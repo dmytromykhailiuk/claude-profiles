@@ -1,0 +1,158 @@
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+
+from _base import ROOT, ProfileCase
+
+FAKE_CLAUDE = '#!/bin/sh\necho "dir=${CLAUDE_CONFIG_DIR-UNSET} args=$*"\n'
+
+
+def make_fake_claude(directory):
+    fake = directory / "claude"
+    fake.write_text(FAKE_CLAUDE)
+    fake.chmod(0o755)
+
+
+class LauncherTests(ProfileCase):
+    def setUp(self):
+        super().setUp()
+        self.fake_dir = self.tmp / "fake"
+        self.fake_dir.mkdir()
+        make_fake_claude(self.fake_dir)
+        py = self.tmp / "py"
+        py.mkdir()
+        (py / "python3").symlink_to(sys.executable)
+        os.environ["PATH"] = f"{self.bin}:{self.fake_dir}:{py}:/usr/bin:/bin"
+        self.run_cli("init", "--default", "personal")
+
+    def test_profile_commands(self):
+        self.run_cli("add", "work")
+        rc, out, _ = self.run_bin(self.bin / "work-claude", "--resume", "abc")
+        self.assertEqual((rc, out), (0, f"dir={self.home / '.claude-work'} args=--resume abc"))
+        rc, out, _ = self.run_bin(self.bin / "personal-claude", "-p", "hi",
+                                  env={"CLAUDE_CONFIG_DIR": str(self.home / ".claude-work")})
+        self.assertEqual((rc, out), (0, "dir=UNSET args=-p hi"))
+
+    def test_launch_repairs_links(self):
+        self.run_cli("add", "work")
+        (self.home / ".claude-work" / "skills").unlink()
+        rc, _, _ = self.run_bin(self.bin / "work-claude")
+        self.assertEqual(rc, 0)
+        self.assertTrue((self.home / ".claude-work" / "skills").is_symlink())
+
+    def test_removed_profile_command_fails(self):
+        (self.bin / "ghost-claude").symlink_to(self.bin / "claude-profile-launch")
+        rc, out, err = self.run_bin(self.bin / "ghost-claude")
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("no profile ghost", err)
+
+    def test_record_hook_through_bin_exits_zero(self):
+        rc, out, err = self.run_bin(self.bin / "claude-profile", "record", "--hook", stdin="garbage")
+        self.assertEqual((rc, out, err), (0, "", ""))
+
+
+class InstallTests(ProfileCase):
+    link_bins = False
+
+    def setUp(self):
+        super().setUp()
+        self.fake_dir = self.tmp / "fake"
+        self.fake_dir.mkdir()
+        make_fake_claude(self.fake_dir)
+        py = self.tmp / "py"
+        py.mkdir()
+        (py / "python3").symlink_to(sys.executable)
+        self.path = f"{self.fake_dir}:{py}:/usr/bin:/bin"
+        os.environ["PATH"] = self.path
+        self.root = self.home / ".local" / "share" / "claude-profiles"
+
+    def install(self, *, source=True, script=ROOT / "install.sh"):
+        env = dict(os.environ)
+        if source:
+            env["CLAUDE_PROFILES_SOURCE"] = str(ROOT)
+        return subprocess.run(["sh", str(script)], capture_output=True, text=True, env=env)
+
+    def test_install_from_local_source(self):
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.root / "lib" / "claude_profiles" / "cli.py").is_file())
+        self.assertFalse((self.root / ".git").exists())
+        for name in ("claude-profile", "claude-profile-launch"):
+            self.assertEqual(os.readlink(self.bin / name), str(self.root / "bin" / name))
+        self.assertIn("is not on your PATH", r.stdout)
+        self.assertIn("claude-profile init --default", r.stdout)
+        self.assertIn("node is not on PATH", r.stderr)
+
+        os.environ["PATH"] = f"{self.bin}:{self.path}"
+        rc, out, err = self.run_bin(self.bin / "claude-profile", "init", "--default", "personal")
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self.run_bin(self.bin / "claude-profile", "add", "work")
+        self.assertEqual(rc, 0, err)
+        rc, out, _ = self.run_bin(self.bin / "work-claude", "x")
+        self.assertEqual(out, f"dir={self.home / '.claude-work'} args=x")
+
+        (self.root / "stale.txt").write_text("old")
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.root / "stale.txt").exists())
+        rc, out, _ = self.run_bin(self.bin / "work-claude", "y")
+        self.assertEqual(out, f"dir={self.home / '.claude-work'} args=y")
+        self.assertEqual(sorted(p.name for p in self.root.parent.iterdir()), ["claude-profiles"])
+
+    def test_install_detects_clone_without_env(self):
+        r = self.install(source=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("downloading", r.stdout)
+        self.assertTrue((self.bin / "claude-profile").is_symlink())
+
+    def test_install_from_installed_copy_and_custom_bin(self):
+        custom = self.tmp / "mybin"
+        os.environ["CLAUDE_PROFILE_BIN_DIR"] = str(custom)
+        os.environ["PATH"] = f"{custom}:{self.path}"
+        self.assertEqual(self.install().returncode, 0)
+        r = self.install(source=False, script=self.root / "install.sh")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("using the installed copy", r.stdout)
+        self.assertNotIn("is not on your PATH", r.stdout)
+        self.assertTrue((custom / "claude-profile").is_symlink())
+
+    def test_install_refuses_real_file_in_bin(self):
+        (self.bin / "claude-profile").write_text("mine")
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual((self.bin / "claude-profile").read_text(), "mine")
+
+    def test_install_rejects_bad_source(self):
+        bad = self.tmp / "bad"
+        bad.mkdir()
+        env = dict(os.environ, CLAUDE_PROFILES_SOURCE=str(bad))
+        r = subprocess.run(["sh", str(ROOT / "install.sh")], capture_output=True, text=True, env=env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(self.root.exists())
+
+    def test_piped_install_downloads_tarball(self):
+        stage = self.tmp / "stage"
+        shutil.copytree(ROOT, stage / "claude-profiles-main", ignore=shutil.ignore_patterns(".git", "__pycache__", "node_modules"))
+        tarball = self.tmp / "main.tar.gz"
+        subprocess.run(["tar", "-czf", str(tarball), "-C", str(stage), "claude-profiles-main"], check=True)
+        env = dict(os.environ, CLAUDE_PROFILES_TARBALL_URL=tarball.as_uri())
+        with open(ROOT / "install.sh", "rb") as f:
+            r = subprocess.run(["sh"], stdin=f, capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("downloading", r.stdout)
+        self.assertTrue((self.root / "bin" / "claude-profile").is_file())
+        self.assertEqual(os.readlink(self.bin / "claude-profile"), str(self.root / "bin" / "claude-profile"))
+
+    def test_piped_install_with_local_source(self):
+        env = dict(os.environ, CLAUDE_PROFILES_SOURCE=str(ROOT))
+        with open(ROOT / "install.sh", "rb") as f:
+            r = subprocess.run(["sh"], stdin=f, capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.bin / "claude-profile").is_symlink())
+
+
+if __name__ == "__main__":
+    unittest.main()
