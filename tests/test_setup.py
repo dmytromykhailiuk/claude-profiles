@@ -41,6 +41,26 @@ class SetupTests(ProfileCase):
         self.assertEqual(installed["hook_command"], self.hook_cmd)
         self.assertEqual(installed["statusline"]["command"], self.sl_cmd)
 
+    def test_paths_with_spaces_are_quoted_and_legacy_entries_recognized(self):
+        spaced = self.tmp / "my bin"
+        spaced.mkdir()
+        (spaced / "claude-profile").symlink_to(self.bin / "claude-profile")
+        os.environ["CLAUDE_PROFILE_BIN_DIR"] = str(spaced)
+        quoted = f"'{spaced / 'claude-profile'}'"
+        self.run_cli("setup", "--statusline", "full")
+        s = self.settings()
+        self.assertEqual(s["statusLine"]["command"], f"{quoted} statusline full")
+        self.assertTrue(any(h["command"] == f"{quoted} record --hook"
+                            for e in s["hooks"]["SessionStart"] for h in e["hooks"]))
+        first = (self.base / "settings.json").read_text()
+        self.run_cli("setup", "--statusline", "full")
+        self.assertEqual((self.base / "settings.json").read_text(), first)
+        legacy = f"{spaced / 'claude-profile'} statusline full"
+        s["statusLine"]["command"] = legacy
+        (self.base / "settings.json").write_text(json.dumps(s))
+        self.run_cli("setup", "--uninstall")
+        self.assertNotIn("statusLine", self.settings())
+
     def test_setup_switches_statusline_mode_and_none(self):
         self.run_cli("setup", "--statusline", "full")
         self.run_cli("setup", "--statusline", "tag")

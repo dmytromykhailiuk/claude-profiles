@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -118,6 +119,13 @@ class InstallTests(ProfileCase):
         self.assertIn("using the installed copy", r.stdout)
         self.assertNotIn("is not on your PATH", r.stdout)
         self.assertTrue((custom / "claude-profile").is_symlink())
+
+    def test_install_records_custom_bin_dir(self):
+        custom = self.tmp / "mybin2"
+        os.environ["CLAUDE_PROFILE_BIN_DIR"] = str(custom)
+        self.assertEqual(self.install().returncode, 0)
+        cfg = json.loads((self.home / ".config" / "claude-profiles" / "config.json").read_text())
+        self.assertEqual(cfg["bin_dir"], str(custom))
 
     def test_install_refuses_real_file_in_bin(self):
         (self.bin / "claude-profile").write_text("mine")

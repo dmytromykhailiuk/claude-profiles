@@ -8,8 +8,8 @@ import sys
 from pathlib import Path
 
 from . import __version__, links, sessions, setup, statusline
-from .config import (COLORS, Config, bin_dir, check_name, command_path, config_path, home, install_root, launcher,
-                     load, real, state_dir)
+from .config import (COLORS, Config, bin_dir, check_name, command_path, config_path, default_bin_dir, home,
+                     install_root, launcher, load, real, state_dir)
 from .util import CliError, die, same_link, warn
 
 
@@ -63,6 +63,8 @@ def _init(cfg: Config, default: str | None, base: str | None) -> None:
         cfg.profiles[new] = cfg.profiles.pop(old)
         cfg.data["default_profile"] = new
     cfg.profiles[new]["config_dir"] = cfg.data["base_dir"]
+    if bin_dir() != default_bin_dir():
+        cfg.data["bin_dir"] = str(bin_dir())
     cfg.save()
     if new != old and same_link(command_path(old), launcher()):
         command_path(old).unlink()
@@ -259,6 +261,9 @@ def cmd_shared(a) -> None:
         return
     if item not in items:
         die(f"{item} is not shared")
+    if item == "settings.json":
+        warn("settings.json is no longer shared: profiles will stop seeing the SessionStart hook and the status line "
+             "that `claude-profile setup` writes only to the base settings.json")
     if item in shared["extra"]:
         shared["extra"].remove(item)
     if item in links.DEFAULT_SHARED and item not in shared["exclude"]:

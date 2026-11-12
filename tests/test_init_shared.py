@@ -76,6 +76,24 @@ class SharedTests(ProfileCase):
         self.run_cli("add", "work")
         self.pdir = self.home / ".claude-work"
 
+    def test_removing_settings_json_warns(self):
+        self.run_cli("init", "--default", "personal")
+        _, err = self.run_cli("shared", "remove", "settings.json")
+        self.assertIn("SessionStart hook", err)
+        self.assertIn("settings.json", self.config()["shared"]["exclude"])
+
+    def test_init_records_custom_bin_dir_and_cli_reads_it(self):
+        custom = self.tmp / "cbin"
+        custom.mkdir()
+        for name in ("claude-profile", "claude-profile-launch"):
+            (custom / name).symlink_to(self.bin / name)
+        os.environ["CLAUDE_PROFILE_BIN_DIR"] = str(custom)
+        self.run_cli("init", "--default", "personal")
+        self.assertEqual(self.config()["bin_dir"], str(custom))
+        del os.environ["CLAUDE_PROFILE_BIN_DIR"]
+        self.run_cli("add", "side")
+        self.assertTrue((custom / "side-claude").is_symlink())
+
     def test_list(self):
         out, _ = self.run_cli("shared", "list")
         self.assertIn("settings.json  [default]", out)

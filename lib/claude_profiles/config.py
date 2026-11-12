@@ -39,8 +39,30 @@ def install_root() -> Path:
     return _xdg("XDG_DATA_HOME", ".local", "share") / "claude-profiles"
 
 
+def default_bin_dir() -> Path:
+    return home() / ".local" / "bin"
+
+
 def bin_dir() -> Path:
-    return Path(os.environ.get("CLAUDE_PROFILE_BIN_DIR") or home() / ".local" / "bin")
+    raw = os.environ.get("CLAUDE_PROFILE_BIN_DIR")
+    if not raw:
+        try:
+            data = read_json(config_path())
+            raw = data.get("bin_dir") if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            raw = None
+    return Path(raw).expanduser() if raw and isinstance(raw, str) else default_bin_dir()
+
+
+def record_bin_dir(path) -> None:
+    p = config_path()
+    try:
+        data = read_json(p)
+    except FileNotFoundError:
+        data = {}
+    if isinstance(data, dict):
+        data["bin_dir"] = str(path)
+        write_json(p, data)
 
 
 def launcher() -> Path:

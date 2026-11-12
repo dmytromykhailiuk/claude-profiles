@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shlex
 import shutil
 from pathlib import Path
 
@@ -18,12 +19,16 @@ def installed_path() -> Path:
     return state_dir() / "installed.json"
 
 
+def _quoted_self() -> str:
+    return shlex.quote(str(self_command()))
+
+
 def hook_command() -> str:
-    return f"{self_command()} record --hook"
+    return f"{_quoted_self()} record --hook"
 
 
 def statusline_entry(mode: str) -> dict:
-    return {"type": "command", "command": f"{self_command()} statusline {mode}", "padding": 0, "refreshInterval": 60}
+    return {"type": "command", "command": f"{_quoted_self()} statusline {mode}", "padding": 0, "refreshInterval": 60}
 
 
 def _load_installed() -> dict:
@@ -95,7 +100,9 @@ def _is_ours(statusline, installed: dict) -> bool:
     if statusline == installed.get("statusline"):
         return True
     cmd = statusline.get("command")
-    return isinstance(cmd, str) and cmd.startswith(f"{self_command()} statusline ")
+    if not isinstance(cmd, str):
+        return False
+    return any(cmd.startswith(f"{prefix} statusline ") for prefix in (_quoted_self(), str(self_command())))
 
 
 def _write_settings(path: Path, before: dict, after: dict, dry_run: bool) -> bool:
@@ -124,7 +131,7 @@ def setup(cfg: Config, statusline: str | None, force: bool, dry_run: bool) -> No
     installed = _load_installed()
     after = copy.deepcopy(before)
     cmd = hook_command()
-    stale = {installed.get("hook_command")} - {None, cmd}
+    stale = {installed.get("hook_command"), f"{self_command()} record --hook"} - {None, cmd}
     _remove_hooks(after, stale)
     if not _has_hook(after, cmd):
         _add_hook(after, cmd)
@@ -172,7 +179,8 @@ def uninstall(cfg: Config, dry_run: bool) -> None:
         return
     before = _load_settings(path)
     after = copy.deepcopy(before)
-    _remove_hooks(after, {installed.get("hook_command"), hook_command()} - {None})
+    legacy = f"{self_command()} record --hook"
+    _remove_hooks(after, {installed.get("hook_command"), hook_command(), legacy} - {None})
     if _is_ours(after.get("statusLine"), installed):
         previous = installed.get("previous_statusline")
         if previous is not None:

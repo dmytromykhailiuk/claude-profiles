@@ -31,7 +31,7 @@ The installer copies the repo to `${XDG_DATA_HOME:-~/.local/share}/claude-profil
 
 | Variable | Effect |
 |---|---|
-| `CLAUDE_PROFILE_BIN_DIR` | Where the commands are linked (default `~/.local/bin`). |
+| `CLAUDE_PROFILE_BIN_DIR` | Where the commands are linked (default `~/.local/bin`). A non-default value is saved as `bin_dir` in `config.json`, so later `claude-profile` runs find it without the variable. |
 | `CLAUDE_PROFILES_SOURCE` | Install from this local checkout instead of downloading. |
 | `CLAUDE_PROFILES_TARBALL_URL` | Download this tarball instead of the `main` branch archive. |
 
@@ -127,7 +127,7 @@ printf '%s %s\n' "$tag" "$my_status"
 | Status line cache and detail pages | `<state>/statusline/cache/`, `<state>/statusline/details/` |
 | Installed settings record | `<state>/installed.json` |
 | Program files | `${XDG_DATA_HOME:-~/.local/share}/claude-profiles` |
-| Commands | `$CLAUDE_PROFILE_BIN_DIR` or `~/.local/bin` |
+| Commands | `$CLAUDE_PROFILE_BIN_DIR`, else `bin_dir` in `config.json`, else `~/.local/bin` |
 
 ```json
 {
@@ -142,6 +142,8 @@ printf '%s %s\n' "$tag" "$my_status"
   "statusline": {"locale": null, "warn_pct": 60, "crit_pct": 85}
 }
 ```
+
+`bin_dir` (optional) is where the commands are linked; it is written by the installer or `init` when it differs from `~/.local/bin`.
 
 `warn_pct` and `crit_pct` set when the dashboard bars turn yellow and red; `locale` formats the dates.
 
