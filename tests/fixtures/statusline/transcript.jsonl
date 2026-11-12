@@ -1,0 +1,6 @@
+{"type":"attachment","attachment":{"type":"prompt_snapshot","systemPrompt":["# System\nYou are a helpful assistant. Follow the rules carefully and be concise."],"tools":[{"name":"Read","description":"Reads a file","schema":"{\"type\":\"object\"}"},{"name":"Bash","description":"Runs a command","schema":"{\"type\":\"object\"}"}]},"timestamp":"2026-01-01T10:00:00Z"}
+{"type":"attachment","attachment":{"type":"skill_listing","isInitial":true,"content":"- commit: Create a git commit\n- review: Review a diff"},"rendered":[{"content":"- commit: Create a git commit\n- review: Review a diff"}],"timestamp":"2026-01-01T10:00:00Z"}
+{"type":"attachment","attachment":{"type":"claude_md"},"rendered":[{"content":"Project memory: use tabs, run tests before commit."}],"timestamp":"2026-01-01T10:00:00Z"}
+{"type":"user","message":{"content":"Please add a login form to the app"},"timestamp":"2026-01-01T10:00:01Z"}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Sure, I will add the form now."},{"type":"tool_use","name":"Read","input":{"file_path":"/x/app.js"}}]},"timestamp":"2026-01-01T10:00:02Z"}
+{"type":"user","message":{"content":[{"type":"tool_result","content":"const app = 1;"}]},"timestamp":"2026-01-01T10:00:03Z"}
