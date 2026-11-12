@@ -63,8 +63,13 @@ def _init(cfg: Config, default: str | None, base: str | None) -> None:
         cfg.profiles[new] = cfg.profiles.pop(old)
         cfg.data["default_profile"] = new
     cfg.profiles[new]["config_dir"] = cfg.data["base_dir"]
-    if bin_dir() != default_bin_dir():
-        cfg.data["bin_dir"] = str(bin_dir())
+    explicit = os.environ.get("CLAUDE_PROFILE_BIN_DIR")
+    if explicit:
+        target = os.path.abspath(os.path.expanduser(explicit))
+        if Path(target) == default_bin_dir():
+            cfg.data.pop("bin_dir", None)
+        else:
+            cfg.data["bin_dir"] = target
     cfg.save()
     if new != old and same_link(command_path(old), launcher()):
         command_path(old).unlink()
@@ -96,7 +101,7 @@ def cmd_add(a) -> None:
     if real(pdir) == real(cfg.base_dir):
         die(f"{pdir} is the base dir")
     _require_launcher()
-    if not cfg.exists:
+    if not cfg.initialized:
         _init(cfg, None, None)
     used = {cfg.color_of(n) for n in [cfg.default, *cfg.others()]}
     color = a.color or next((c for c in COLORS if c not in used), COLORS[1])

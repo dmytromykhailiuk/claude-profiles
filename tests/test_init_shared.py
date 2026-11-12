@@ -46,6 +46,30 @@ class InitTests(ProfileCase):
         self.assertTrue((self.bin / "work-claude").is_symlink())
         self.run_cli("add", "default", code=1)
 
+    def link_bins_into(self, d):
+        d.mkdir(parents=True, exist_ok=True)
+        for name in ("claude-profile", "claude-profile-launch"):
+            (d / name).symlink_to(self.bin / name)
+
+    def test_init_with_default_bin_dir_removes_recorded_one(self):
+        custom = self.tmp / "custom"
+        self.link_bins_into(custom)
+        os.environ["CLAUDE_PROFILE_BIN_DIR"] = str(custom)
+        self.run_cli("init")
+        self.assertEqual(self.config()["bin_dir"], str(custom))
+        os.environ["CLAUDE_PROFILE_BIN_DIR"] = str(self.bin)
+        self.run_cli("init")
+        self.assertNotIn("bin_dir", self.config())
+
+    def test_init_makes_relative_bin_dir_absolute(self):
+        self.link_bins_into(self.tmp / "relbin")
+        os.environ["CLAUDE_PROFILE_BIN_DIR"] = "relbin"
+        old = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, old)
+        self.run_cli("init")
+        self.assertEqual(self.config()["bin_dir"], os.path.abspath("relbin"))
+
     def test_missing_config_behaves_as_default(self):
         out, _ = self.run_cli("list", "--json")
         rows = json.loads(out)

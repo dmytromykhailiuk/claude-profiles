@@ -61,6 +61,18 @@ class SetupTests(ProfileCase):
         self.run_cli("setup", "--uninstall")
         self.assertNotIn("statusLine", self.settings())
 
+    def test_plain_setup_requotes_legacy_statusline(self):
+        spaced = self.tmp / "my bin"
+        spaced.mkdir()
+        (spaced / "claude-profile").symlink_to(self.bin / "claude-profile")
+        os.environ["CLAUDE_PROFILE_BIN_DIR"] = str(spaced)
+        self.run_cli("setup", "--statusline", "tag")
+        s = self.settings()
+        s["statusLine"]["command"] = f"{spaced / 'claude-profile'} statusline tag"
+        (self.base / "settings.json").write_text(json.dumps(s))
+        self.run_cli("setup")
+        self.assertEqual(self.settings()["statusLine"]["command"], f"'{spaced / 'claude-profile'}' statusline tag")
+
     def test_setup_switches_statusline_mode_and_none(self):
         self.run_cli("setup", "--statusline", "full")
         self.run_cli("setup", "--statusline", "tag")

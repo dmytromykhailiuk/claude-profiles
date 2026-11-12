@@ -17,6 +17,10 @@ main() {
   data_home=${XDG_DATA_HOME:-$HOME/.local/share}
   root="$data_home/claude-profiles"
   bin_dir=${CLAUDE_PROFILE_BIN_DIR:-$HOME/.local/bin}
+  case "$bin_dir" in
+    /*) ;;
+    *) bin_dir="$PWD/$bin_dir" ;;
+  esac
 
   command -v python3 >/dev/null 2>&1 || fail "python3 is required (3.10 or newer)"
   python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' \
@@ -88,7 +92,7 @@ main() {
     say "linked $target"
   done
 
-  if [ -n "${CLAUDE_PROFILE_BIN_DIR:-}" ] && [ "$bin_dir" != "$HOME/.local/bin" ]; then
+  if [ -n "${CLAUDE_PROFILE_BIN_DIR:-}" ]; then
     PYTHONPATH="$root/lib" python3 -c 'import sys; from claude_profiles.config import record_bin_dir; record_bin_dir(sys.argv[1])' "$bin_dir" || warn "could not record $bin_dir in the config; set CLAUDE_PROFILE_BIN_DIR when running claude-profile"
   fi
 

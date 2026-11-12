@@ -157,6 +157,12 @@ def setup(cfg: Config, statusline: str | None, force: bool, dry_run: bool) -> No
                 after.pop("statusLine", None)
             previous = None
     elif ours:
+        legacy = f"{self_command()} statusline "
+        cmd_now = current.get("command")
+        if _quoted_self() != str(self_command()) and isinstance(cmd_now, str) and cmd_now.startswith(legacy):
+            mode = cmd_now[len(legacy):].strip()
+            if mode in ("full", "tag"):
+                after["statusLine"] = current = statusline_entry(mode)
         record["statusline"] = current
     if previous is not None:
         record["previous_statusline"] = previous

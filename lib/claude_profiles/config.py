@@ -54,15 +54,26 @@ def bin_dir() -> Path:
     return Path(raw).expanduser() if raw and isinstance(raw, str) else default_bin_dir()
 
 
+def _absolute(path) -> Path:
+    return Path(os.path.abspath(os.path.expanduser(str(path))))
+
+
 def record_bin_dir(path) -> None:
+    target = _absolute(path)
     p = config_path()
     try:
         data = read_json(p)
     except FileNotFoundError:
         data = {}
-    if isinstance(data, dict):
-        data["bin_dir"] = str(path)
-        write_json(p, data)
+    if not isinstance(data, dict):
+        return
+    if target == default_bin_dir():
+        if "bin_dir" not in data:
+            return
+        del data["bin_dir"]
+    else:
+        data["bin_dir"] = str(target)
+    write_json(p, data)
 
 
 def launcher() -> Path:
@@ -97,6 +108,7 @@ class Config:
     def __init__(self, data: dict | None = None, exists: bool = False):
         data = data if isinstance(data, dict) else {}
         self.exists = exists
+        self.initialized = exists and "default_profile" in data
         self.data = data
         data["version"] = 1
         data.setdefault("default_profile", FALLBACK_DEFAULT)
@@ -169,6 +181,7 @@ class Config:
     def save(self) -> None:
         write_json(config_path(), self.data)
         self.exists = True
+        self.initialized = True
 
 
 def load() -> Config:

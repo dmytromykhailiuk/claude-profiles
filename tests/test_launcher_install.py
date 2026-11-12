@@ -127,6 +127,35 @@ class InstallTests(ProfileCase):
         cfg = json.loads((self.home / ".config" / "claude-profiles" / "config.json").read_text())
         self.assertEqual(cfg["bin_dir"], str(custom))
 
+    def test_add_after_custom_bin_install_runs_init(self):
+        custom = self.tmp / "mybin3"
+        os.environ["CLAUDE_PROFILE_BIN_DIR"] = str(custom)
+        os.environ["PATH"] = f"{custom}:{self.path}"
+        self.assertEqual(self.install().returncode, 0)
+        rc, _, err = self.run_bin(custom / "claude-profile", "add", "work")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue((custom / "default-claude").is_symlink())
+        self.assertTrue((custom / "work-claude").is_symlink())
+        cfg = json.loads(self.config_file.read_text())
+        self.assertEqual(cfg["default_profile"], "default")
+        self.assertEqual(cfg["bin_dir"], str(custom))
+
+    def test_install_makes_relative_bin_dir_absolute(self):
+        os.environ["CLAUDE_PROFILE_BIN_DIR"] = "relbin"
+        cwd = self.tmp / "cwd"
+        cwd.mkdir()
+        env = dict(os.environ, CLAUDE_PROFILES_SOURCE=str(ROOT))
+        r = subprocess.run(["sh", str(ROOT / "install.sh")], capture_output=True, text=True, env=env, cwd=cwd)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((cwd / "relbin" / "claude-profile").is_symlink())
+        self.assertEqual(json.loads(self.config_file.read_text())["bin_dir"], str(cwd.resolve() / "relbin"))
+
+    def test_install_with_default_bin_dir_drops_recorded_one(self):
+        self.config_file.parent.mkdir(parents=True)
+        self.config_file.write_text(json.dumps({"bin_dir": str(self.tmp / "old"), "x": 1}))
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(json.loads(self.config_file.read_text()), {"x": 1})
+
     def test_install_refuses_real_file_in_bin(self):
         (self.bin / "claude-profile").write_text("mine")
         r = self.install()
