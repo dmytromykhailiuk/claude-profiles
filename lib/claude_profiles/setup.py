@@ -7,12 +7,13 @@ import shlex
 import shutil
 from pathlib import Path
 
-from .config import Config, self_command, state_dir
-from .util import die, read_json, write_json
+from .config import Config, install_root, self_command, state_dir
+from .util import die, read_json, warn, write_json
 
 HOOK_EVENT = "SessionStart"
 HOOK_MATCHER = "startup|resume|clear|compact"
 STATUSLINE_MODES = ("full", "tag", "none")
+PLUGIN_DIRS_VAR = "CLAUDE_CODE_PLUGIN_DIRS"
 
 
 def installed_path() -> Path:
@@ -29,6 +30,46 @@ def hook_command() -> str:
 
 def statusline_entry(mode: str) -> dict:
     return {"type": "command", "command": f"{_quoted_self()} statusline {mode}", "padding": 0, "refreshInterval": 60}
+
+
+def plugin_dir() -> Path:
+    return install_root() / "plugin"
+
+
+def _same_dir(entry: str, path: str) -> bool:
+    return os.path.normpath(os.path.expanduser(entry)) == os.path.normpath(path)
+
+
+def _plugin_entries(settings: dict) -> list:
+    env = settings.get("env")
+    raw = env.get(PLUGIN_DIRS_VAR) if isinstance(env, dict) else None
+    return [e for e in raw.split(":") if e] if isinstance(raw, str) else []
+
+
+def _add_plugin(settings: dict, path: str) -> None:
+    entries = _plugin_entries(settings)
+    if any(_same_dir(e, path) for e in entries):
+        return
+    env = settings.get("env")
+    if not isinstance(env, dict):
+        env = settings["env"] = {}
+    env[PLUGIN_DIRS_VAR] = ":".join([*entries, path])
+
+
+def _remove_plugin(settings: dict, paths: set) -> None:
+    env = settings.get("env")
+    if not isinstance(env, dict) or not isinstance(env.get(PLUGIN_DIRS_VAR), str):
+        return
+    entries = _plugin_entries(settings)
+    kept = [e for e in entries if not any(_same_dir(e, p) for p in paths)]
+    if len(kept) == len(entries):
+        return
+    if kept:
+        env[PLUGIN_DIRS_VAR] = ":".join(kept)
+    else:
+        del env[PLUGIN_DIRS_VAR]
+        if not env:
+            del settings["env"]
 
 
 def _load_installed() -> dict:
@@ -54,6 +95,14 @@ def _load_settings(path: Path) -> dict:
 def _has_hook(settings: dict, command: str) -> bool:
     for entry in (settings.get("hooks") or {}).get(HOOK_EVENT) or []:
         if isinstance(entry, dict) and any(isinstance(h, dict) and h.get("command") == command
+                                           for h in entry.get("hooks") or []):
+            return True
+    return False
+
+
+def _has_profile_hook(settings: dict) -> bool:
+    for entry in (settings.get("hooks") or {}).get(HOOK_EVENT) or []:
+        if isinstance(entry, dict) and any(isinstance(h, dict) and "claude-profile" in str(h.get("command"))
                                            for h in entry.get("hooks") or []):
             return True
     return False
@@ -125,7 +174,7 @@ def _write_settings(path: Path, before: dict, after: dict, dry_run: bool) -> boo
     return True
 
 
-def setup(cfg: Config, statusline: str | None, force: bool, dry_run: bool) -> None:
+def setup(cfg: Config, statusline: str | None, force: bool, dry_run: bool, plugin: bool = False) -> str | None:
     path = cfg.base_dir / "settings.json"
     before = _load_settings(path)
     installed = _load_installed()
@@ -133,10 +182,14 @@ def setup(cfg: Config, statusline: str | None, force: bool, dry_run: bool) -> No
     cmd = hook_command()
     stale = {installed.get("hook_command"), f"{self_command()} record --hook"} - {None, cmd}
     _remove_hooks(after, stale)
-    if not _has_hook(after, cmd):
+    own_hook = _has_hook(after, cmd)
+    if not own_hook and not _has_profile_hook(after):
         _add_hook(after, cmd)
+        own_hook = True
 
-    record = {"settings": str(path), "hook_command": cmd}
+    record = {"settings": str(path)}
+    if own_hook:
+        record["hook_command"] = cmd
     current = after.get("statusLine")
     ours = _is_ours(current, installed)
     previous = installed.get("previous_statusline")
@@ -166,15 +219,24 @@ def setup(cfg: Config, statusline: str | None, force: bool, dry_run: bool) -> No
         record["statusline"] = current
     if previous is not None:
         record["previous_statusline"] = previous
+    plugin_path = str(plugin_dir())
+    if plugin:
+        if not os.path.isdir(os.path.join(plugin_path, ".claude-plugin")):
+            warn(f"{plugin_path} holds no plugin yet; run install.sh to put it there")
+        _add_plugin(after, plugin_path)
+        record["plugin_dir"] = plugin_path
+    elif installed.get("plugin_dir") and any(_same_dir(e, installed["plugin_dir"]) for e in _plugin_entries(after)):
+        record["plugin_dir"] = installed["plugin_dir"]
 
     changed = _write_settings(path, before, after, dry_run)
     if dry_run:
         if not changed:
             print(f"{path} is already up to date")
-        return
+        return cmd if own_hook else None
     if not changed:
         print(f"{path} is already up to date")
     write_json(installed_path(), record)
+    return cmd if own_hook else None
 
 
 def uninstall(cfg: Config, dry_run: bool) -> None:
@@ -187,6 +249,7 @@ def uninstall(cfg: Config, dry_run: bool) -> None:
     after = copy.deepcopy(before)
     legacy = f"{self_command()} record --hook"
     _remove_hooks(after, {installed.get("hook_command"), hook_command(), legacy} - {None})
+    _remove_plugin(after, {installed.get("plugin_dir"), str(plugin_dir())} - {None})
     if _is_ours(after.get("statusLine"), installed):
         previous = installed.get("previous_statusline")
         if previous is not None:

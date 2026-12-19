@@ -81,6 +81,11 @@ main() {
     say "installed $src -> $root"
   fi
   chmod +x "$root/bin/claude-profile" "$root/bin/claude-profile-launch"
+  if [ -f "$root/plugin/.claude-plugin/plugin.json" ]; then
+    say "/switch-profile plugin: $root/plugin"
+  else
+    warn "the /switch-profile plugin is missing from $root/plugin"
+  fi
 
   mkdir -p "$bin_dir"
   for name in claude-profile claude-profile-launch; do
@@ -113,6 +118,8 @@ main() {
   say "  claude-profile init --default <name>     # e.g. personal; uses ~/.claude"
   say "  claude-profile add work                  # creates work-claude with its own login"
   say "  claude-profile setup [--statusline full] # session hook and the status line"
+  say "  claude-profile setup --plugin            # /switch-profile in every profile"
+  say "  claude-profile migrate-legacy            # only if the old single-file claude-profile was installed"
   say "  work-claude, then /login inside it"
 }
 

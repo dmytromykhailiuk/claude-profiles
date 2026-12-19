@@ -7,7 +7,14 @@ import unittest
 
 from _base import ROOT, ProfileCase
 
-FAKE_CLAUDE = '#!/bin/sh\necho "dir=${CLAUDE_CONFIG_DIR-UNSET} args=$*"\n'
+FAKE_CLAUDE = """#!/bin/sh
+echo "dir=${CLAUDE_CONFIG_DIR-UNSET} args=$*"
+if [ -n "$FAKE_ENV_OUT" ]; then
+  echo "sup=${CLAUDE_PROFILES_SUPERVISOR_PID-UNSET} ppid=$PPID dialog=${CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG-UNSET}" > "$FAKE_ENV_OUT"
+  ps -o args= -p "$PPID" >> "$FAKE_ENV_OUT"
+fi
+exit "${FAKE_EXIT:-0}"
+"""
 
 
 def make_fake_claude(directory):
@@ -35,6 +42,27 @@ class LauncherTests(ProfileCase):
         rc, out, _ = self.run_bin(self.bin / "personal-claude", "-p", "hi",
                                   env={"CLAUDE_CONFIG_DIR": str(self.home / ".claude-work")})
         self.assertEqual((rc, out), (0, "dir=UNSET args=-p hi"))
+
+    def launch(self, path, *args, env):
+        out_file = self.tmp / "env.out"
+        e = dict(os.environ, FAKE_ENV_OUT=str(out_file), **env)
+        p = subprocess.Popen([str(path), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=e)
+        out, err = p.communicate(timeout=30)
+        info, ps_args = out_file.read_text().splitlines()
+        return p, out.strip(), err, info, ps_args.strip()
+
+    def test_exit_code_and_supervisor_env_through_launcher(self):
+        self.run_cli("add", "work")
+        p, out, err, info, ps_args = self.launch(self.bin / "work-claude", "--version", env={"FAKE_EXIT": "3"})
+        self.assertEqual(p.returncode, 3, err)
+        self.assertEqual(out, f"dir={self.home / '.claude-work'} args=--version")
+        self.assertEqual(info, f"sup={p.pid} ppid={p.pid} dialog=UNSET")
+        self.assertTrue(ps_args.endswith(f"{self.bin}/claude-profile run work -- --version"), ps_args)
+        p, out, err, info, _ = self.launch(self.bin / "personal-claude", "--version",
+                                           env={"FAKE_EXIT": "0", "CLAUDE_CONFIG_DIR": str(self.home / ".claude-work")})
+        self.assertEqual(p.returncode, 0, err)
+        self.assertEqual(out, "dir=UNSET args=--version")
+        self.assertEqual(info, f"sup={p.pid} ppid={p.pid} dialog=UNSET")
 
     def test_launch_repairs_links(self):
         self.run_cli("add", "work")
@@ -95,12 +123,21 @@ class InstallTests(ProfileCase):
         rc, out, _ = self.run_bin(self.bin / "work-claude", "x")
         self.assertEqual(out, f"dir={self.home / '.claude-work'} args=x")
 
+        plugin = self.root / "plugin"
+        for rel in (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/switch-profile.ts", "types/index.d.ts"):
+            self.assertEqual((plugin / rel).read_bytes(), (ROOT / "plugin" / rel).read_bytes(), rel)
+        self.assertIn(f"/switch-profile plugin: {plugin}", r.stdout)
+        self.assertIn("claude-profile setup --plugin", r.stdout)
+
         (self.root / "stale.txt").write_text("old")
+        (plugin / "hooks" / "stale.ts").write_text("old")
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse((self.root / "stale.txt").exists())
-        rc, out, _ = self.run_bin(self.bin / "work-claude", "y")
-        self.assertEqual(out, f"dir={self.home / '.claude-work'} args=y")
+        self.assertFalse((plugin / "hooks" / "stale.ts").exists())
+        self.assertTrue((plugin / "hooks" / "switch-profile.ts").is_file())
+        rc, out, _ = self.run_bin(self.bin / "work-claude", "y", env={"FAKE_EXIT": "4"})
+        self.assertEqual((rc, out), (4, f"dir={self.home / '.claude-work'} args=y"))
         self.assertEqual(sorted(p.name for p in self.root.parent.iterdir()), ["claude-profiles"])
 
     def test_install_detects_clone_without_env(self):

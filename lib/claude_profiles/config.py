@@ -159,6 +159,11 @@ class Config:
             return None if real(self.base_dir) == real(default_base_dir()) else self.base_dir
         return self.profile_dir(name)
 
+    def herdr_agent(self) -> str | None:
+        switch = self.data.get("switch")
+        raw = switch.get("herdr_agent") if isinstance(switch, dict) else None
+        return str(Path(raw).expanduser()) if isinstance(raw, str) and raw else None
+
     def color_of(self, name: str) -> str:
         entry = self.profiles.get(name)
         if isinstance(entry, dict) and entry.get("color") in COLORS:

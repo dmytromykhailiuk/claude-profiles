@@ -7,7 +7,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import __version__, links, sessions, setup, statusline
+from . import __version__, legacy, links, sessions, setup, statusline, supervisor, switch
 from .config import (COLORS, Config, bin_dir, check_name, command_path, config_path, default_bin_dir, home,
                      install_root, launcher, load, real, state_dir)
 from .util import CliError, die, same_link, warn
@@ -184,18 +184,22 @@ def cmd_list(a) -> None:
 
 
 def cmd_ensure(a) -> None:
-    cfg = load()
-    if a.name == cfg.default:
-        if a.print_dir:
-            print(cfg.launch_dir(a.name) or "")
-        return
-    if a.name not in cfg.others():
-        die(f"no profile {a.name}; create it with `claude-profile add {a.name}`", 2)
-    pdir = cfg.profile_dir(a.name)
-    for p in links.ensure_links(cfg, a.name, pdir):
-        warn(p)
+    pdir = supervisor.ensure_profile(load(), a.name)
     if a.print_dir:
-        print(pdir)
+        print(pdir or "")
+
+
+def cmd_run(argv: list[str]) -> int:
+    if not argv or argv[0].startswith("-"):
+        die("usage: claude-profile run <name> -- <claude args>", 2)
+    rest = argv[1:]
+    if rest[:1] == ["--"]:
+        rest = rest[1:]
+    return supervisor.Supervisor(argv[0], rest).run()
+
+
+def cmd_switch(a) -> int:
+    return switch.cmd_switch(a.target, a.session, a.pid, a.cont, a.json)
 
 
 def cmd_dir(a) -> None:
@@ -285,9 +289,16 @@ def cmd_setup(a) -> None:
     if a.uninstall:
         setup.uninstall(cfg, a.dry_run)
         return
-    setup.setup(cfg, a.statusline, a.force, a.dry_run)
+    hook = setup.setup(cfg, a.statusline, a.force, a.dry_run, a.plugin)
     if not a.dry_run:
-        print(f"SessionStart hook: {setup.hook_command()}")
+        print(f"SessionStart hook: {hook}" if hook else "SessionStart hook: kept the existing claude-profile hook")
+        if a.plugin:
+            print(f"/switch-profile plugin: {setup.plugin_dir()} (in env.{setup.PLUGIN_DIRS_VAR})")
+
+
+def cmd_migrate_legacy(a) -> None:
+    report = legacy.migrate(a.dry_run)
+    print(json.dumps(report, indent=2) if a.json else legacy.render(report))
 
 
 def cmd_statusline(a) -> int:
@@ -365,12 +376,28 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("action", choices=("list", "add", "remove"))
     s.add_argument("item", nargs="?")
     s.set_defaults(fn=cmd_shared)
-    s = sub.add_parser("setup", help="install the SessionStart hook and optionally the status line")
+    s = sub.add_parser("setup", help="install the SessionStart hook, optionally the status line and the /switch-profile plugin")
     s.add_argument("--statusline", choices=setup.STATUSLINE_MODES)
     s.add_argument("--force", action="store_true", help="replace a status line that is not ours")
+    s.add_argument("--plugin", action="store_true",
+                   help="load the /switch-profile plugin in every profile (env.CLAUDE_CODE_PLUGIN_DIRS)")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--uninstall", action="store_true", help="remove only what setup installed")
     s.set_defaults(fn=cmd_setup)
+    s = sub.add_parser("migrate-legacy", help="import the old single-file claude-profile registry and session map")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_migrate_legacy)
+    s = sub.add_parser("run", help="run claude for a profile under the switch supervisor: run <name> -- <args>")
+    s.add_argument("name")
+    s.add_argument("args", nargs=argparse.REMAINDER)
+    s = sub.add_parser("switch", help="switch a running session and its Herdr sub-agents to another profile")
+    s.add_argument("target")
+    s.add_argument("--session", default="", help="session id of the running session")
+    s.add_argument("--pid", default="", help="pid of the session's claude process")
+    s.add_argument("--continue", dest="cont", action="store_true", help="the current turn was aborted; continue it")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_switch)
     s = sub.add_parser("statusline", help="status line command for Claude Code")
     s.add_argument("mode", choices=("tag", "full"))
     s.set_defaults(fn=cmd_statusline)
@@ -384,6 +411,17 @@ def main(argv=None) -> int:
     if argv[:1] == ["record"] and "--hook" in argv:
         _record_hook()
         return 0
+    if argv[:1] == ["switch-worker"]:
+        if len(argv) != 2:
+            warn("usage: claude-profile switch-worker <session_id>")
+            return 2
+        return switch.run_worker(argv[1])
+    if argv[:1] == ["run"]:
+        try:
+            return cmd_run(argv[1:])
+        except CliError as e:
+            warn(str(e))
+            return e.code
     a = build_parser().parse_args(argv)
     try:
         return a.fn(a) or 0

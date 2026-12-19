@@ -1,9 +1,4 @@
 #!/bin/sh
 name=$(basename "$0")
 name=${name%-claude}
-dir=$("$(dirname "$0")/claude-profile" ensure "$name" --print-dir) || exit $?
-if [ -z "$dir" ]; then
-  unset CLAUDE_CONFIG_DIR
-  exec claude "$@"
-fi
-CLAUDE_CONFIG_DIR="$dir" exec claude "$@"
+exec "$(dirname "$0")/claude-profile" run "$name" -- "$@"

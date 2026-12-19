@@ -41,6 +41,22 @@ class SetupTests(ProfileCase):
         self.assertEqual(installed["hook_command"], self.hook_cmd)
         self.assertEqual(installed["statusline"]["command"], self.sl_cmd)
 
+    def test_existing_legacy_hook_is_not_duplicated_and_statusline_untouched(self):
+        legacy_hook = "bash ~/.claude/profiles/hooks/claude-profile-session.sh"
+        dashboard = {"type": "command", "command": "node ~/.claude/statusline/dashboard.js"}
+        s = self.settings()
+        s["hooks"]["SessionStart"].append({"hooks": [{"type": "command", "command": legacy_hook}]})
+        s["statusLine"] = dashboard
+        (self.base / "settings.json").write_text(json.dumps(s))
+        self.run_cli("setup")
+        after = self.settings()
+        commands = [h["command"] for e in after["hooks"]["SessionStart"] for h in e["hooks"]]
+        self.assertEqual(commands, ["mine", legacy_hook])
+        self.assertEqual(after["statusLine"], dashboard)
+        self.assertNotIn("hook_command", json.loads((self.state / "installed.json").read_text()))
+        self.run_cli("setup", "--uninstall")
+        self.assertEqual(self.settings(), s)
+
     def test_paths_with_spaces_are_quoted_and_legacy_entries_recognized(self):
         spaced = self.tmp / "my bin"
         spaced.mkdir()
@@ -148,6 +164,65 @@ class SetupTests(ProfileCase):
         self.run_cli("setup")
         work = json.loads((self.home / ".claude-work" / "settings.json").read_text())
         self.assertEqual(len(self.our_hooks(work)), 1)
+
+
+class SetupPluginTests(ProfileCase):
+    def setUp(self):
+        super().setUp()
+        self.run_cli("init", "--default", "personal")
+        self.plugin = self.home / ".local" / "share" / "claude-profiles" / "plugin"
+        (self.plugin / ".claude-plugin").mkdir(parents=True)
+        (self.plugin / ".claude-plugin" / "plugin.json").write_text('{"name": "switch-profile"}')
+
+    def plugin_dirs(self):
+        return self.settings().get("env", {}).get("CLAUDE_CODE_PLUGIN_DIRS")
+
+    def test_plugin_is_added_once_and_keeps_foreign_paths(self):
+        (self.base / "settings.json").write_text(json.dumps({
+            "theme": "dark", "env": {"FOO": "1", "CLAUDE_CODE_PLUGIN_DIRS": "/opt/mods:~/my-mod"}}))
+        out, err = self.run_cli("setup", "--plugin")
+        self.assertEqual(err, "")
+        self.assertIn(f"/switch-profile plugin: {self.plugin}", out)
+        self.assertEqual(self.plugin_dirs(), f"/opt/mods:~/my-mod:{self.plugin}")
+        first = (self.base / "settings.json").read_text()
+        self.run_cli("setup", "--plugin")
+        self.assertEqual((self.base / "settings.json").read_text(), first)
+        self.assertEqual(self.settings()["env"]["FOO"], "1")
+        installed = json.loads((self.state / "installed.json").read_text())
+        self.assertEqual(installed["plugin_dir"], str(self.plugin))
+
+    def test_plugin_path_already_listed_is_not_duplicated(self):
+        (self.base / "settings.json").write_text(json.dumps({
+            "env": {"CLAUDE_CODE_PLUGIN_DIRS": f"{self.plugin}/:/opt/mods"}}))
+        self.run_cli("setup", "--plugin")
+        self.assertEqual(self.plugin_dirs(), f"{self.plugin}/:/opt/mods")
+
+    def test_plain_setup_keeps_plugin_and_uninstall_removes_only_it(self):
+        (self.base / "settings.json").write_text(json.dumps({
+            "theme": "dark", "env": {"FOO": "1", "CLAUDE_CODE_PLUGIN_DIRS": "/opt/mods"}}))
+        self.run_cli("setup", "--plugin")
+        self.run_cli("setup")
+        self.assertEqual(self.plugin_dirs(), f"/opt/mods:{self.plugin}")
+        self.assertEqual(json.loads((self.state / "installed.json").read_text())["plugin_dir"], str(self.plugin))
+        self.run_cli("setup", "--uninstall")
+        self.assertEqual(self.settings(), {"theme": "dark", "env": {"FOO": "1", "CLAUDE_CODE_PLUGIN_DIRS": "/opt/mods"}})
+
+    def test_uninstall_drops_emptied_env(self):
+        self.run_cli("setup", "--plugin")
+        self.assertEqual(self.plugin_dirs(), str(self.plugin))
+        self.run_cli("uninstall")
+        self.assertEqual(self.settings(), {"theme": "dark"})
+
+    def test_dry_run_and_missing_plugin_warning(self):
+        before = (self.base / "settings.json").read_text()
+        out, _ = self.run_cli("setup", "--plugin", "--dry-run")
+        self.assertIn("CLAUDE_CODE_PLUGIN_DIRS", out)
+        self.assertEqual((self.base / "settings.json").read_text(), before)
+        (self.plugin / ".claude-plugin" / "plugin.json").unlink()
+        (self.plugin / ".claude-plugin").rmdir()
+        _, err = self.run_cli("setup", "--plugin")
+        self.assertIn("holds no plugin yet", err)
+        self.assertEqual(self.plugin_dirs(), str(self.plugin))
 
 
 class UninstallTests(ProfileCase):

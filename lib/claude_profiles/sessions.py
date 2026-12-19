@@ -7,10 +7,11 @@ import shlex
 import shutil
 from pathlib import Path
 
-from .config import Config, command_path, state_dir
+from .config import Config, command_path, real, state_dir
 from .util import atomic_write
 
 MAP_COMPACT_AT = 5000
+SESSION_DATA = ("file-history/{sid}", "tasks/session-{short}", "teams/session-{short}")
 
 
 def map_path() -> Path:
@@ -78,3 +79,25 @@ def command_for(cfg: Config, name: str) -> str:
 def resume_command(cfg: Config, session_id: str) -> str:
     cmd = command_for(cfg, profile_of(cfg, session_id))
     return f"{shlex.quote(cmd)} --resume {shlex.quote(session_id)}"
+
+
+def copy_session_data(session_id: str, src_dir, dst_dir) -> list[Path]:
+    copied: list[Path] = []
+    if not session_id or real(src_dir) == real(dst_dir):
+        return copied
+    for pattern in SESSION_DATA:
+        rel = pattern.format(sid=session_id, short=session_id[:8])
+        src, dst = Path(src_dir) / rel, Path(dst_dir) / rel
+        if not src.is_dir() or real(src) == real(dst):
+            continue
+        for root, dirs, files in os.walk(src):
+            here = Path(root)
+            out = dst / here.relative_to(src)
+            out.mkdir(parents=True, exist_ok=True)
+            for name in [*files, *(d for d in dirs if (here / d).is_symlink())]:
+                target = out / name
+                if os.path.lexists(target):
+                    continue
+                shutil.copy2(here / name, target, follow_symlinks=False)
+                copied.append(target)
+    return copied
