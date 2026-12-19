@@ -13,7 +13,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import sessions
+from . import rotation, sessions
 from .config import PACKAGE_ROOT, Config, command_path, home, load, real
 from .supervisor import DISABLE_DIALOG_ENV, SUPERVISOR_PID_ENV, relaunch_args, request_path, switch_dir
 from .util import CliError, write_json
@@ -29,8 +29,9 @@ RESULT_KEYS = ("switched", "skipped", "failed", "untrusted")
 HERDR_AGENT_CACHE = ("plugins", "cache", "herdr-agents", "herdr-agents")
 HERDR_AGENT_BIN = ("skills", "herdr-agent", "bin", "herdr-agent")
 PROMPT_CONTINUE = "Continue from where you stopped. The session was switched to the {target} profile."
-PROMPT_SUBAGENTS = ("Session relaunched on the {target} profile. Run herdr-agent wait <id> in the background for each "
-                    "live sub-agent listed in the session context, then continue.")
+PROMPT_SUBAGENTS = ("Session relaunched on the {target} profile. For each live sub-agent listed in the session context "
+                    "run herdr-agent wait <id> in the background; for one whose status is api_error run herdr-agent "
+                    "send <id> --prompt continue --wait in the background instead. Then continue.")
 POLL = 0.1
 
 
@@ -378,6 +379,17 @@ def log(session_id: str, msg: str) -> None:
         f.write(f"{stamp} [{os.getpid()}] {msg}\n")
 
 
+def detect_transport(pid: int, env=None) -> dict | None:
+    env = os.environ if env is None else env
+    sup = env.get(SUPERVISOR_PID_ENV, "")
+    herdr = shutil.which("herdr", path=env.get("PATH"))
+    if sup.isdigit() and proc_ppid(pid) == int(sup):
+        return {"transport": "supervisor", "supervisor_pid": int(sup)}
+    if env.get("HERDR_ENV") == "1" and env.get("HERDR_PANE_ID") and herdr:
+        return {"transport": "herdr-pane", "pane_id": env["HERDR_PANE_ID"], "herdr": herdr}
+    return None
+
+
 def precheck(target: str, session_id: str, pid_raw: str, cont: bool, env=None) -> dict:
     env = dict(os.environ if env is None else env)
     if not session_id or not SID_RE.match(session_id):
@@ -399,18 +411,15 @@ def precheck(target: str, session_id: str, pid_raw: str, cont: bool, env=None) -
         _refuse(job, f"the session is already on profile {target}")
     if not pid_alive(pid):
         _refuse(job, f"process {pid} is not running")
-    sup = env.get(SUPERVISOR_PID_ENV, "")
-    herdr = shutil.which("herdr", path=env.get("PATH"))
-    if sup.isdigit() and proc_ppid(pid) == int(sup):
-        job["transport"], job["supervisor_pid"] = "supervisor", int(sup)
-    elif env.get("HERDR_ENV") == "1" and env.get("HERDR_PANE_ID") and herdr:
-        job["transport"], job["pane_id"], job["herdr"] = "herdr-pane", env["HERDR_PANE_ID"], herdr
+    transport = detect_transport(pid, env)
+    if transport is None:
+        _refuse(job, f"Start the session with {cur['name']}-claude to use /switch-profile.")
+    job.update(transport)
+    if job["transport"] == "herdr-pane":
         argv = proc_argv(pid)
         if not argv:
             _refuse(job, f"cannot read the arguments of process {pid}")
         job["argv"] = argv
-    else:
-        _refuse(job, f"Start the session with {cur['name']}-claude to use /switch-profile.")
     cwd = proc_cwd(pid) or os.getcwd()
     job["cwd"] = cwd
     if not is_trusted(cwd, trust_file(cfg, target)):
@@ -466,7 +475,12 @@ def cmd_switch(target: str, session_id: str, pid_raw: str, cont: bool, as_json: 
     out = {"ok": False, "target": target or "", "from": "", "transport": "", "subagents": 0}
     try:
         job = precheck(target, session_id, pid_raw, cont, env)
-        start_worker(job, env)
+        previous = rotation.note_switch(session_id, target)
+        try:
+            start_worker(job, env)
+        except Refusal:
+            rotation.revert_switch(session_id, previous)
+            raise
     except Refusal as e:
         job = e.job or {}
         out.update({"from": job.get("from", ""), "transport": job.get("transport", ""), "error": str(e)})

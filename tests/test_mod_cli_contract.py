@@ -2,17 +2,57 @@ import json
 import os
 import re
 import subprocess
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _base import ROOT, ProfileCase
 
 SID = "f1a3b623-f4b4-4437-bc2f-597e8cdebc69"
-MOD = ROOT / "plugin" / "hooks" / "switch-profile.ts"
+HOOKS = ROOT / "plugin" / "hooks"
 
 LIST_FIELDS = {"name", "default"}
 CURRENT_FIELDS = {"name"}
 SWITCH_FIELDS = {"ok", "target", "from", "transport", "subagents", "error"}
+
+BIND_FIELDS = {"ok", "session_id", "profiles", "warnings"}
+UNBIND_FIELDS = {"ok", "session_id"}
+BINDINGS_FIELDS = {"ok", "bound", "profiles", "resume_at", "wait_target", "last_target", "poll_seconds", "warnings"}
+LIMITS_REPORT_FIELDS = {"ok", "profile", "blocked"}
+ROTATION_NEXT_FIELDS = {"ok", "action", "reason", "current", "candidates", "target", "resume_at"}
+OK_FIELDS = {"ok"}
+
+PROMPT_RESUME = (
+    "Usage limits have reset on the {profile} profile. Continue from where you stopped; for a Herdr sub-agent "
+    "that ended on an API error, run herdr-agent send <id> --prompt continue --wait in the background instead of wait."
+)
+
+REPLIES = {
+    "BindReply": ("bindOut", BIND_FIELDS),
+    "UnbindReply": ("unbindOut", UNBIND_FIELDS),
+    "BindingsReply": ("bindingsOut", BINDINGS_FIELDS),
+    "LimitsReportReply": ("reportOut", LIMITS_REPORT_FIELDS),
+    "RotationNextReply": ("nextOut", ROTATION_NEXT_FIELDS),
+    "OkReply": ("ackOut", OK_FIELDS),
+}
+
+ARGV = {
+    "bindArgv": "'bind','--session',sid,'--pid',pid,...names,'--json'",
+    "unbindArgv": "'unbind','--session',sid,'--json'",
+    "bindingsArgv": "'bindings','--session',sid,'--json'",
+    "reportArgv": "'limits','report','--session',sid,...(agentId?['--agent',agentId]:[]),"
+                  "...windows.flatMap(w=>['--window',w]),...(exhausted?['--exhausted']:[]),'--json'",
+    "nextArgv": "'rotation','next','--session',sid,'--json'",
+    "waitArgv": "'rotation','wait','--session',sid,'--target',target,'--resume-at',resumeAt,'--json'",
+    "resumedArgv": "'rotation','resumed','--session',sid,'--json'",
+}
+
+
+def mod_source():
+    files = sorted(p for p in HOOKS.glob("*.ts") if not p.name.endswith((".test.ts", ".test.tsx")))
+    return "\n".join(p.read_text() for p in files)
 
 
 class ModContractTests(ProfileCase):
@@ -71,7 +111,7 @@ class ModContractTests(ProfileCase):
         self.assertTrue(data["error"])
 
     def test_mod_reads_only_declared_fields(self):
-        src = MOD.read_text()
+        src = mod_source()
         argv = re.search(r"const argv = \[(.*?)\]\n", src).group(1)
         self.assertEqual(
             argv.replace(" ", ""),
@@ -88,6 +128,53 @@ class ModContractTests(ProfileCase):
         for name in SWITCH_FIELDS | CURRENT_FIELDS | LIST_FIELDS:
             with self.subTest(name=name):
                 self.assertRegex(src, rf"\b{name}\b")
+
+
+class ModRotationContractTests(unittest.TestCase):
+    def setUp(self):
+        self.src = mod_source()
+
+    def test_reply_types_declare_exactly_the_contract_fields(self):
+        for type_name, (_, declared) in REPLIES.items():
+            with self.subTest(type=type_name):
+                match = re.search(rf"\btype {type_name} = \{{(.*?)\}}\n", self.src, re.S)
+                self.assertIsNotNone(match, f"{type_name} is not declared")
+                keys = set(re.findall(r"(?:^|[{;\n])\s*(\w+)\??:", match.group(1)))
+                self.assertEqual(keys, declared)
+
+    def test_mod_reads_only_declared_rotation_fields(self):
+        for type_name, (var, declared) in REPLIES.items():
+            with self.subTest(var=var):
+                self.assertRegex(self.src, rf"\bparse<{type_name}>\(")
+                fields = set(re.findall(rf"\b{var}\??\.(\w+)", self.src))
+                self.assertTrue(fields, f"the mod no longer reads {var}.<field>")
+                self.assertLessEqual(fields, declared)
+
+    def test_rotation_argv_matches_the_cli(self):
+        found = dict(re.findall(r"^const (\w+Argv) = \([^)]*\) => \[(.*)\]$", self.src, re.M))
+        self.assertEqual(set(found), set(ARGV))
+        for name, expected in ARGV.items():
+            with self.subTest(argv=name):
+                self.assertEqual(found[name].replace(" ", ""), expected)
+                self.assertRegex(self.src, rf"\b{name}\(")
+
+    def test_window_argument_is_kind_pct_at_iso(self):
+        self.assertRegex(
+            self.src,
+            r"`\$\{(\w+)\.kind\}=\$\{\1\.percentUsed\}\$\{\1\.resetsAt \? `@\$\{\1\.resetsAt\}` : ''\}`")
+        windows = re.search(r"const WINDOWS = \[(.*?)\]", self.src).group(1)
+        self.assertEqual(set(re.findall(r"'(\w+)'", windows)), {"five_hour", "seven_day"})
+
+    def test_prompt_resume_text(self):
+        match = re.search(r"const PROMPT_RESUME =\s*'([^']*)'", self.src)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), PROMPT_RESUME)
+
+    def test_rotation_switches_through_run_switch_with_auto(self):
+        self.assertEqual(len(re.findall(r"const argv = \['switch'", self.src)), 1)
+        self.assertRegex(self.src, r"runSwitch\(\$, candidate, \{ auto: true \}\)")
+        self.assertRegex(self.src, r"runSwitch\(\$, target, \{ auto: false \}\)")
+        self.assertRegex(self.src, r"let cont = auto\b")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,6 @@
 import type { EngineInterface, ProcessRunResult, Register } from 'claude-code'
+import { ask, failure, herdr, makeCli, message, parse, type Cli } from './cli'
+import { registerRotation, startRotation } from './rotation'
 
 type Profile = { name: string; default: boolean }
 type Current = { name: string }
@@ -11,100 +13,65 @@ type SwitchResult = {
   error?: string
 }
 
+export type SwitchOutcome = { ok: boolean; text: string; error?: string }
+
 const turn = { plugin: 'switch-profile', key: 'turn' } as const
 const CANCEL = 'Cancel'
 const ABORT = 'Abort and switch'
 
-type Cli = (args: string[], timeoutMs?: number) => Promise<ProcessRunResult>
+export type Session = { cli: Cli; listed: ProcessRunResult; sid: string; pid: string }
 
-function binOf(env: Record<string, string>): string | undefined {
-  const root = env.CLAUDE_PLUGIN_ROOT
-  if (!root) return undefined
-  return root.replace(/\/+$/, '').replace(/\/[^/]+$/, '') + '/bin/claude-profile'
-}
-
-async function makeCli($: EngineInterface, env: Record<string, string>): Promise<{ cli: Cli; listed: ProcessRunResult }> {
-  const bound = (bin: string): Cli => (args, timeoutMs = 30_000) => $.process.run([bin, ...args], { env, timeoutMs })
-  const own = binOf(env)
-  if (own) {
-    try {
-      const cli = bound(own)
-      return { cli, listed: await cli(['list', '--json']) }
-    } catch {}
-  }
-  const cli = bound('claude-profile')
-  return { cli, listed: await cli(['list', '--json']) }
-}
-
-function parse<T>(r: ProcessRunResult): T | undefined {
-  try {
-    return JSON.parse(r.stdout) as T
-  } catch {
-    return undefined
-  }
-}
-
-function failure(what: string, r: ProcessRunResult): string {
-  const detail = (r.stderr || r.stdout).trim().split('\n').pop() || `exit ${r.exitCode}`
-  return `claude-profile ${what} failed: ${detail}`
-}
-
-async function ask($: EngineInterface, question: string, options: string[]): Promise<string | undefined> {
-  try {
-    return await $.ui.ask(question, options)
-  } catch {
-    return undefined
-  }
-}
-
-async function switchProfile($: EngineInterface): Promise<string> {
-  const agentId = await $.env.get('HERDR_AGENT_ID')
-  if (agentId) return 'Run /switch-profile in the root session; it switches the whole agent tree.'
-
+export async function openSession($: EngineInterface, probe?: string[]): Promise<Session | string> {
   const env = await $.process.hookEnv()
   const pid = env.CLAUDE_PID
   if (!pid || !/^\d+$/.test(pid)) return 'Cannot find the Claude process id.'
   const sid = env.CLAUDE_CODE_SESSION_ID
   if (!sid) return 'Cannot find the session id.'
-
-  const info = await $.session.info()
-  if (info.state?.status === 'waiting') return 'Answer the pending dialog first.'
-
-  let cli: Cli
-  let listed: ProcessRunResult
   try {
-    ;({ cli, listed } = await makeCli($, env))
+    const { cli, listed } = await makeCli($, env, probe)
+    return { cli, listed, sid, pid }
   } catch (err) {
-    return `Cannot run claude-profile: ${err instanceof Error ? err.message : String(err)}`
+    return `Cannot run claude-profile: ${message(err)}`
   }
+}
+
+export async function listProfiles(
+  session: Session,
+): Promise<{ profiles: Profile[]; current: Current } | string> {
+  const { cli, listed } = session
   const profiles = listed.exitCode === 0 ? parse<Profile[]>(listed) : undefined
   if (!Array.isArray(profiles)) return failure('list', listed)
   const shown = await cli(['current', '--json'])
   const current = shown.exitCode === 0 ? parse<Current>(shown) : undefined
   if (!current || typeof current.name !== 'string') return failure('current', shown)
+  return { profiles: profiles.filter(p => typeof p.name === 'string'), current }
+}
 
-  const others = profiles.map(p => p.name).filter(name => name !== current.name).slice(0, 3)
-  if (others.length === 0) return `No other profile to switch to; this session runs on ${current.name}.`
+export async function turnRunning($: EngineInterface): Promise<string> {
+  return (await $.state.get(turn)).value || ''
+}
 
-  const target = await ask(
-    $,
-    `Switch this session from ${current.name} to which profile? It restarts on the new account; ` +
-      'built-in Agent-tool sub-agents, background Bash commands and workflows of this session are lost.',
-    [...others, CANCEL],
-  )
-  if (target === undefined || !others.includes(target)) return 'Switch cancelled.'
+export async function runSwitch($: EngineInterface, target: string, { auto }: { auto: boolean }): Promise<SwitchOutcome> {
+  const refuse = (text: string): SwitchOutcome => ({ ok: false, text, error: text })
+  const info = await $.session.info()
+  if (info.state?.status === 'waiting') return refuse('Answer the pending dialog first.')
+  const session = await openSession($)
+  if (typeof session === 'string') return refuse(session)
+  const { cli, sid, pid } = session
 
-  let cont = false
-  const running = (await $.state.get(turn)).value
+  let cont = auto
+  const running = await turnRunning($)
   if (running) {
-    const answer = await ask($, 'A turn is running. Abort it and switch?', [ABORT, CANCEL])
-    if (answer !== ABORT) return 'Switch cancelled.'
+    if (!auto) {
+      const answer = await ask($, 'A turn is running. Abort it and switch?', [ABORT, CANCEL])
+      if (answer !== ABORT) return refuse('Switch cancelled.')
+    }
     try {
       await $.turn.abort({ turnId: running })
       cont = true
     } catch {
-      const still = (await $.state.get(turn)).value
-      if (still === running) return 'Cannot abort the running turn; switch cancelled.'
+      const still = await turnRunning($)
+      if (still === running) return refuse('Cannot abort the running turn; switch cancelled.')
     }
   }
 
@@ -113,16 +80,57 @@ async function switchProfile($: EngineInterface): Promise<string> {
   try {
     r = await cli(argv, 120_000)
   } catch (err) {
-    return `claude-profile switch failed: ${err instanceof Error ? err.message : String(err)}`
+    return refuse(`claude-profile switch failed: ${message(err)}`)
   }
   const result = parse<SwitchResult>(r)
-  if (!result || typeof result.ok !== 'boolean') return failure('switch', r)
-  const aborted = cont ? 'The turn was aborted. ' : ''
-  if (!result.ok) return `${aborted}Cannot switch to ${target}: ${result.error || `exit ${r.exitCode}`}`
-  if (result.subagents > 0) {
-    return `Switching ${result.subagents} sub-agents first; this can take a few minutes. Do not type in this session.`
+  if (!result || typeof result.ok !== 'boolean') return refuse(failure('switch', r))
+  const aborted = running && cont ? 'The turn was aborted. ' : ''
+  if (!result.ok) {
+    const error = result.error || `exit ${r.exitCode}`
+    return { ok: false, text: `${aborted}Cannot switch to ${target}: ${error}`, error }
   }
-  return `Switching from ${result.from} to ${result.target}; this session restarts in a moment.`
+  if (result.subagents > 0) {
+    return {
+      ok: true,
+      text: `Switching ${result.subagents} sub-agents first; this can take a few minutes. Do not type in this session.`,
+    }
+  }
+  return { ok: true, text: `Switching from ${result.from} to ${result.target}; this session restarts in a moment.` }
+}
+
+async function switchProfile($: EngineInterface, args: string): Promise<string> {
+  const { agentId } = await herdr($)
+  if (agentId) return 'Run /switch-profile in the root session; it switches the whole agent tree.'
+
+  const info = await $.session.info()
+  if (info.state?.status === 'waiting') return 'Answer the pending dialog first.'
+
+  const session = await openSession($)
+  if (typeof session === 'string') return session
+  const listing = await listProfiles(session)
+  if (typeof listing === 'string') return listing
+  const { profiles, current } = listing
+  const names = profiles.map(p => p.name)
+
+  const named = args.trim().split(/\s+/)[0] || ''
+  let target: string | undefined
+  if (named) {
+    if (!names.includes(named)) return `Unknown profile ${named}. Profiles: ${names.join(', ') || 'none'}.`
+    if (named === current.name) return `This session already runs on ${current.name}.`
+    target = named
+  } else {
+    const others = names.filter(name => name !== current.name).slice(0, 3)
+    if (others.length === 0) return `No other profile to switch to; this session runs on ${current.name}.`
+    target = await ask(
+      $,
+      `Switch this session from ${current.name} to which profile? It restarts on the new account; ` +
+        'built-in Agent-tool sub-agents, background Bash commands and workflows of this session are lost.',
+      [...others, CANCEL],
+    )
+    if (target === undefined || !others.includes(target)) return 'Switch cancelled.'
+  }
+
+  return (await runSwitch($, target, { auto: false })).text
 }
 
 export const register: Register = on => {
@@ -130,9 +138,11 @@ export const register: Register = on => {
     await $.command.register({
       name: 'switch-profile',
       description: 'Switch this session and its Herdr sub-agents to another Claude profile',
+      argumentHint: '[NAME]',
       immediate: true,
       isTerminalOnly: true,
     })
+    await startRotation($)
     return next(e)
   })
 
@@ -149,8 +159,10 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('command.run', { command: 'switch-profile' }, async $ => ({
-    text: await switchProfile($),
+  on('command.run', { command: 'switch-profile' }, async ($, e) => ({
+    text: await switchProfile($, e.args),
     isTextDisplayOnly: true,
   }))
+
+  registerRotation(on)
 }

@@ -462,9 +462,11 @@ class WorkerTests(SwitchCase):
                 root.wait(5)
                 req = self.events("sigterm")[0]["request"]
                 self.assertIs(req["continue"], True)
-                self.assertEqual(req["prompt"], "Session relaunched on the personal profile. Run herdr-agent wait "
-                                                "<id> in the background for each live sub-agent listed in the "
-                                                "session context, then continue.")
+                self.assertEqual(req["prompt"], "Session relaunched on the personal profile. For each live "
+                                                "sub-agent listed in the session context run herdr-agent wait <id> "
+                                                "in the background; for one whose status is api_error run "
+                                                "herdr-agent send <id> --prompt continue --wait in the background "
+                                                "instead. Then continue.")
 
     def test_continue_without_subagents_uses_prompt_a(self):
         root = self.start_root()

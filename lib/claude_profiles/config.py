@@ -12,6 +12,9 @@ COLOR_CODES = {
     "green": (80, 200, 120), "magenta": (220, 110, 230), "orange": (245, 150, 70), "blue": (120, 170, 255),
     "cyan": (80, 210, 220), "yellow": (235, 190, 60), "red": (240, 85, 85),
 }
+ROTATION_DEFAULTS = {"threshold_pct": 100, "poll_seconds": 15, "resume_margin_seconds": 60,
+                     "error_cooldown_seconds": 900}
+ROTATION_MIN = {"threshold_pct": 0, "poll_seconds": 1, "resume_margin_seconds": 0, "error_cooldown_seconds": 0}
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 
@@ -163,6 +166,20 @@ class Config:
         switch = self.data.get("switch")
         raw = switch.get("herdr_agent") if isinstance(switch, dict) else None
         return str(Path(raw).expanduser()) if isinstance(raw, str) and raw else None
+
+    @property
+    def rotation(self) -> dict:
+        raw = self.data.get("rotation")
+        raw = raw if isinstance(raw, dict) else {}
+        out = {}
+        for key, default in ROTATION_DEFAULTS.items():
+            value = raw.get(key)
+            if key == "threshold_pct":
+                ok = isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 100
+            else:
+                ok = isinstance(value, int) and not isinstance(value, bool) and value >= ROTATION_MIN[key]
+            out[key] = value if ok else default
+        return out
 
     def color_of(self, name: str) -> str:
         entry = self.profiles.get(name)

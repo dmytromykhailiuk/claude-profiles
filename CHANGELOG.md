@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0 — 2026-12-19
+
+- `/bind-profiles [NAME...|off|status]`: bind a set of profiles to a session; when the current profile hits its 5-hour
+  or 7-day limit (or the API reports a rate limit), the root session switches to the next bound profile, round-robin,
+  and continues the turn. If all are blocked it waits for the earliest reset and then continues.
+- `/switch-profile NAME` switches without the picker.
+- CLI: `bind`, `unbind`, `bindings`, `limits`, `limits report`, `rotation next`, `rotation wait`, `rotation resumed`;
+  new `rotation` block in `config.json`; state in `<state>/rotation/` and `<state>/usage/`.
+- Sub-agents that stopped on an API error continue after a switch with herdr-agents 0.6.2 or newer.
+- Known limits: a restart loses built-in Agent-tool sub-agents and background Bash; a short 429 blocks a profile for
+  15 minutes; the plugin behaviour tests run locally only; check Anthropic's terms of use before rotating
+  subscriptions.
+
 ## 0.2.0 — 2026-12-19
 
 - `/switch-profile`: a Claude Code plugin (`plugin/`) that moves the running session and its live Herdr sub-agents to

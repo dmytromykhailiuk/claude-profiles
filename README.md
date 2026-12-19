@@ -65,6 +65,14 @@ dir the default profile also runs with `CLAUDE_CONFIG_DIR` set.
 | `setup [--statusline full\|tag\|none] [--plugin] [--force] [--dry-run] [--uninstall]` | Install the SessionStart hook, the status line and (`--plugin`) the `/switch-profile` plugin. |
 | `run NAME -- ARGS` | Run `claude` for a profile under the switch supervisor; the `<name>-claude` commands call this. |
 | `switch TARGET --session SID --pid PID [--continue] [--json]` | Move a running session to another profile (what `/switch-profile` calls). |
+| `bind --session SID --pid PID NAME... [--cwd DIR] [--json]` | Bind a profile set to a session for rotation (what `/bind-profiles` calls). |
+| `unbind --session SID [--json]` | Remove the session's binding. |
+| `bindings [--session SID] [--json]` | Show one session's binding, or all bindings. |
+| `limits [--json]` | Usage snapshots of all profiles with `blocked` and `available_at`. |
+| `limits report --session SID [--agent ID] [--window KIND=PCT[@ISO]]... [--exhausted] [--json]` | Record a profile's usage windows or an exhausted limit (sessions and sub-agents call this). |
+| `rotation next --session SID [--json]` | Decide the next action: `none`, `switch`, `wait` or `resume`. |
+| `rotation wait --session SID --target NAME --resume-at ISO [--json]` | Record that the session waits for a limit reset. |
+| `rotation resumed --session SID [--json]` | Clear the recorded wait. |
 | `migrate-legacy [--dry-run] [--json]` | Import the registry and session map of the old single-file `claude-profile`. |
 | `statusline full\|tag` | Status line command for Claude Code. |
 | `uninstall` | Remove the hook, status line and commands; keep profiles and logins. |
@@ -147,6 +155,48 @@ Limitations:
 - It needs a terminal session (`-p`, the SDK, the desktop app and VS Code do not list it), and refuses while a
   permission prompt or another dialog waits for an answer.
 
+`/switch-profile NAME` (argument hint `[NAME]`) switches straight to that profile without the picker. An unknown name
+prints the list of profiles and switches nothing.
+
+## Rotating profiles on usage limits: `/bind-profiles`
+
+`/bind-profiles [NAME...|off|status]` binds a set of profiles to the current session. When the profile in use runs out
+of its usage limit, the root session switches itself to the next bound profile, round-robin, with the same mechanism
+as `/switch-profile`, and continues the turn that was running.
+
+- `/bind-profiles` with no arguments: with two profiles it binds both; with three to five it shows a multi-select of
+  the others (the current profile is always first); with more it asks for names as arguments.
+- `/bind-profiles work personal` binds in that order; `status` shows the binding and `off` removes it
+  (`claude-profile bind`, `unbind`, `bindings`). Binding needs at least two known profiles and warns when the
+  folder is not trusted in some profile or the session has no supported transport.
+- Every session, root or Herdr sub-agent, reports its profile's usage windows (`limits report`) to
+  `<state>/usage/<profile>.json`. The limit belongs to the account, so a sub-agent's report is the signal for the
+  root. The root polls `rotation next` every `poll_seconds` and, when its own report shows the profile blocked, right away. `KIND` is `five_hour` or `seven_day`. Only the root switches;
+  sub-agents just report.
+- A profile is blocked when the 5-hour or 7-day window reaches `threshold_pct` and has not reset yet, or when the API
+  returns a rate-limit error. Without a confirmed window an error blocks the profile for `error_cooldown_seconds`.
+  A window whose reset time has passed counts as fresh; a profile with no data is available.
+- `rotation next` returns `action` `none`, `switch`, `wait` or `resume` and a `reason`: `ok`, `unbound`, `switching`,
+  `waiting`, `blocked`, `all_blocked` or `wait_over`. It never switches to a profile that is still blocked.
+- When every bound profile is blocked, the session waits for the profile whose limit resets first
+  (`rotation wait`), switches to it if needed once the reset plus `resume_margin_seconds` has passed, and then sends a
+  prompt to continue (`rotation resumed`).
+- A refused switch (trust, lock, `herdr-agent --check`) makes the next candidate be tried (except when a switch is already running); a failure is shown as a
+  toast and logged. `bindings` warns when a switch did not happen. Bindings live in `<state>/rotation/<session-id>.json`.
+
+Limitations and risks:
+
+- The restart loses built-in Agent-tool sub-agents, background Bash commands and workflows of the root session. Use
+  Herdr agents for long work.
+- A short 429 is reported like an exhausted limit, so it can cause an extra switch; it blocks the profile for only
+  `error_cooldown_seconds` (15 minutes by default), not until the window resets.
+- Sub-agents that stopped on an API error continue after a switch only with herdr-agents 0.6.2 or newer; older
+  versions leave them waiting.
+- Binding files are small and are not removed automatically; `off` deletes them.
+- The `claude plugin test` behaviour tests of the mod run locally only, not in CI.
+- Rotating between several subscriptions to get around limits may conflict with Anthropic's terms of use for
+  consumer plans. Check them first; the decision is yours.
+
 ## Migrating from the old single-file `claude-profile`
 
 If the earlier one-file `claude-profile` (registry in `~/.claude/shared/claude-profiles.json`, session map in
@@ -195,6 +245,8 @@ printf '%s %s\n' "$tag" "$my_status"
 | Status line cache and detail pages | `<state>/statusline/cache/`, `<state>/statusline/details/` |
 | Installed settings record | `<state>/installed.json` |
 | Switch requests, locks and worker logs | `<state>/switch/` |
+| Rotation bindings | `<state>/rotation/` |
+| Per-profile usage snapshots | `<state>/usage/` |
 | `/switch-profile` plugin | `${XDG_DATA_HOME:-~/.local/share}/claude-profiles/plugin` |
 | Program files | `${XDG_DATA_HOME:-~/.local/share}/claude-profiles` |
 | Commands | `$CLAUDE_PROFILE_BIN_DIR`, else `bin_dir` in `config.json`, else `~/.local/bin` |
@@ -209,11 +261,15 @@ printf '%s %s\n' "$tag" "$my_status"
     "work": {"config_dir": "/Users/me/.claude-work", "color": "magenta"}
   },
   "shared": {"extra": [], "exclude": []},
-  "statusline": {"locale": null, "warn_pct": 60, "crit_pct": 85}
+  "statusline": {"locale": null, "warn_pct": 60, "crit_pct": 85},
+  "rotation": {"threshold_pct": 100, "poll_seconds": 15, "resume_margin_seconds": 60, "error_cooldown_seconds": 900}
 }
 ```
 
 `bin_dir` (optional) is where the commands are linked; it is written by the installer or `init` when it differs from `~/.local/bin`.
+
+`rotation` (optional) tunes `/bind-profiles`: the usage percent that blocks a profile, the poll interval, the margin
+after a reset before continuing, and the cooldown after an API rate-limit error. Missing or invalid keys use the values shown (`threshold_pct` must be above 0 and at most 100; the others whole numbers, `poll_seconds` at least 1).
 
 `warn_pct` and `crit_pct` set when the dashboard bars turn yellow and red; `locale` formats the dates.
 
@@ -245,6 +301,7 @@ config are kept.
 python3 -m unittest discover -s tests -v
 node --test tests/statusline.test.mjs
 claude plugin validate plugin
+claude plugin test plugin   # mod behaviour tests, local only
 shellcheck install.sh bin/claude-profile-launch
 ```
 
