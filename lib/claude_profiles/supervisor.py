@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import links
+from . import links, rotation, sessions
 from .config import Config, load, state_dir
 from .util import CliError, die, warn, write_json
 
@@ -40,6 +40,8 @@ BOOL_FLAGS = frozenset({
 DROP_VALUE_FLAGS = frozenset({"--session-id", "--resume", "-r", "--from-pr"})
 DROP_BOOL_FLAGS = frozenset({"--continue", "-c", "--fork-session", "-p", "--print"})
 FORWARDED = (signal.SIGTERM, signal.SIGHUP)
+FALLBACK_ENV = "CLAUDE_PROFILES_SWITCH_FALLBACK_S"
+FALLBACK_DEFAULT_S = 30.0
 
 
 def switch_dir() -> Path:
@@ -189,6 +191,31 @@ def _stopped(pid: int) -> bool:
     return out.strip().startswith("T")
 
 
+def fallback_window(env) -> float:
+    try:
+        value = float(env.get(FALLBACK_ENV, ""))
+    except (TypeError, ValueError):
+        return FALLBACK_DEFAULT_S
+    return value if value >= 0 else FALLBACK_DEFAULT_S
+
+
+def fallback_prompt(last: dict) -> str:
+    prompt = last["prompt"]
+    if not prompt:
+        return ""
+    from .switch import PROMPT_CONTINUE, PROMPT_SUBAGENTS
+    head = (f"Relaunching on the {last['target']} profile failed; the session was resumed on the previous profile"
+            f" {last['from']}.")
+    relaunched = PROMPT_SUBAGENTS.format(target=last["target"])
+    relaunched = relaunched[:relaunched.index(".") + 1]
+    switched = PROMPT_CONTINUE.format(target=last["target"])
+    if prompt.startswith(relaunched):
+        return head + prompt[len(relaunched):]
+    if prompt.startswith(switched):
+        return f"{head} Continue from where you stopped.{prompt[len(switched):]}"
+    return f"{head} {prompt}"
+
+
 class Supervisor:
     def __init__(self, name: str, args: list[str], env=None):
         self.name = name
@@ -244,20 +271,49 @@ class Supervisor:
         proc.returncode = exit_code(status)
         return proc.pid, status
 
+    def fallback(self, last: dict, code: int, elapsed: float) -> tuple[bool, Path | None]:
+        sid, frm, target = last["session_id"], last["from"], last["target"]
+        try:
+            config_dir = ensure_profile(load(), frm)
+        except CliError as e:
+            warn(f"cannot fall back to profile {frm}: {e}")
+            return False, None
+        msg = (f"claude exited with code {code} {elapsed:.1f}s after the switch to {target};"
+               f" resuming session {sid} on the previous profile {frm}")
+        print(f"claude-profile: {msg}", file=sys.stderr, flush=True)
+        rotation.note_switch(sid, frm)
+        try:
+            sessions.record(sid, frm)
+            from .switch import log
+            log(sid, f"supervisor fallback: {msg}")
+        except OSError as e:
+            warn(f"cannot record the fallback of {sid}: {e}")
+        return True, config_dir
+
     def run(self) -> int:
         self.install_signals()
         cfg = load()
         config_dir = ensure_profile(cfg, self.name)
         args, switched = self.args, False
+        window = fallback_window(self.env)
+        last: dict | None = None
         while True:
             if self.aborted is not None:
                 return 128 + self.aborted
+            started = time.monotonic()
             pid, status = self.spawn(args, child_env(self.env, config_dir, os.getpid(), switched))
+            elapsed = time.monotonic() - started
             code = exit_code(status)
             path = request_path(pid)
             req = read_request(path)
             if req is None:
-                return code
+                if last is None or code == 0 or self.aborted is not None or elapsed >= window:
+                    return code
+                ok, config_dir = self.fallback(last, code, elapsed)
+                if not ok:
+                    return code
+                args, last = relaunch_args(self.args, last["session_id"], fallback_prompt(last)), None
+                continue
             if self.aborted is not None or not _valid(req):
                 if self.aborted is None:
                     warn(f"ignoring invalid switch request {path}")
@@ -271,4 +327,7 @@ class Supervisor:
                 warn(f"{e}; using the config dir from the switch request")
                 config_dir = req.get("config_dir") or None
             prompt = req.get("prompt") if isinstance(req.get("prompt"), str) else ""
+            frm = req.get("from") if isinstance(req.get("from"), str) else ""
+            last = ({"session_id": req["session_id"], "target": req["target"], "from": frm, "prompt": prompt}
+                    if frm and frm != req["target"] else None)
             args, switched = relaunch_args(self.args, req["session_id"], prompt), True

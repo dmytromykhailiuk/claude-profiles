@@ -5,6 +5,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -15,7 +16,7 @@ HOOKS = ROOT / "plugin" / "hooks"
 
 LIST_FIELDS = {"name", "default"}
 CURRENT_FIELDS = {"name"}
-SWITCH_FIELDS = {"ok", "target", "from", "transport", "subagents", "error"}
+SWITCH_FIELDS = {"ok", "target", "from", "transport", "subagents", "warnings", "error"}
 
 BIND_FIELDS = {"ok", "session_id", "profiles", "warnings"}
 UNBIND_FIELDS = {"ok", "session_id"}
@@ -90,7 +91,7 @@ class ModContractTests(ProfileCase):
 
     def test_switch_refusal_shape(self):
         data = self.switch("work", code=3)
-        self.assertLessEqual(SWITCH_FIELDS - {"transport"}, set(data))
+        self.assertLessEqual(SWITCH_FIELDS - {"transport", "warnings"}, set(data))
         self.assertIs(data["ok"], False)
         self.assertEqual(data["target"], "work")
         self.assertEqual(data["from"], "work")
@@ -102,6 +103,19 @@ class ModContractTests(ProfileCase):
         data = self.switch("nope", "--continue", code=3)
         self.assertIs(data["ok"], False)
         self.assertTrue(data["error"])
+
+    def test_switch_accepts_rotation_flag(self):
+        data = self.switch("nope", "--rotation", "--continue", code=3)
+        self.assertIs(data["ok"], False)
+        self.assertTrue(data["error"])
+
+    def test_switch_refusal_carries_auth_env_warnings(self):
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-test"}):
+            data = self.switch("nope", code=3)
+        self.assertIs(data["ok"], False)
+        self.assertIsInstance(data["warnings"], list)
+        self.assertEqual(len(data["warnings"]), 1)
+        self.assertIn("ANTHROPIC_API_KEY", data["warnings"][0])
 
     def test_switch_usage_error_is_json(self):
         os.environ["CLAUDE_CONFIG_DIR"] = str(self.home / ".claude-work")
@@ -115,7 +129,8 @@ class ModContractTests(ProfileCase):
         argv = re.search(r"const argv = \[(.*?)\]\n", src).group(1)
         self.assertEqual(
             argv.replace(" ", ""),
-            "'switch',target,'--session',sid,'--pid',pid,...(cont?['--continue']:[]),'--json'")
+            "'switch',target,'--session',sid,'--pid',pid,...(cont?['--continue']:[]),...(auto?['--rotation']:[]),"
+            "'--json'")
         used = {
             "result": (set(re.findall(r"\bresult\.(\w+)", src)), SWITCH_FIELDS),
             "current": (set(re.findall(r"\bcurrent\.(\w+)", src)), CURRENT_FIELDS),

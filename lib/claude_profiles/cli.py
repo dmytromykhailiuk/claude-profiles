@@ -201,7 +201,7 @@ def cmd_run(argv: list[str]) -> int:
 
 
 def cmd_switch(a) -> int:
-    return switch.cmd_switch(a.target, a.session, a.pid, a.cont, a.json)
+    return switch.cmd_switch(a.target, a.session, a.pid, a.cont, a.json, auto=a.rotation)
 
 
 def cmd_dir(a) -> None:
@@ -592,6 +592,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--session", default="", help="session id of the running session")
     s.add_argument("--pid", default="", help="pid of the session's claude process")
     s.add_argument("--continue", dest="cont", action="store_true", help="the current turn was aborted; continue it")
+    s.add_argument("--rotation", action="store_true",
+                   help="the switch comes from the profile rotation: wait up to 30 s, not 300 s, for running turns")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_switch)
     s = sub.add_parser("bind", help="bind a session to profiles it rotates through when usage limits run out")

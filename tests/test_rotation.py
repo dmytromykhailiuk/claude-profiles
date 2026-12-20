@@ -8,7 +8,7 @@ from unittest import mock
 
 from _base import ProfileCase
 
-from claude_profiles import rotation, supervisor, switch
+from claude_profiles import auth, rotation, supervisor, switch
 from claude_profiles.config import ROTATION_DEFAULTS, Config
 
 SID = "f1a3b623-f4b4-4437-bc2f-597e8cdebc69"
@@ -394,6 +394,9 @@ class CliTests(RotationCliCase):
 class SwitchRecordsBindingTests(RotationCliCase):
     def setUp(self):
         super().setUp()
+        logged_in = mock.patch.object(auth, "auth_status", return_value=(True, "logged in"))
+        logged_in.start()
+        self.addCleanup(logged_in.stop)
         os.environ[supervisor.SUPERVISOR_PID_ENV] = str(os.getpid())
         cwd = switch.proc_cwd(self.sleeper.pid) or os.getcwd()
         claude_json = self.home / ".claude.json"

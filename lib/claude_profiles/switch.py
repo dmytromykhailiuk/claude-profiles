@@ -13,26 +13,38 @@ import time
 import traceback
 from pathlib import Path
 
-from . import rotation, sessions
+from . import auth, rotation, sessions
 from .config import PACKAGE_ROOT, Config, command_path, home, load, real
 from .supervisor import DISABLE_DIALOG_ENV, SUPERVISOR_PID_ENV, relaunch_args, request_path, switch_dir
-from .util import CliError, write_json
+from .util import CliError, same_link, write_json
 
 JOB_ENV = "CLAUDE_PROFILES_SWITCH_JOB"
 TERM_WAIT_ENV = "CLAUDE_PROFILES_SWITCH_TERM_WAIT"
 LOCK_WAIT_ENV = "CLAUDE_PROFILES_SWITCH_LOCK_WAIT"
 HERDR_TIMEOUT_ENV = "CLAUDE_PROFILES_SWITCH_HERDR_TIMEOUT"
 CHECK_TIMEOUT_ENV = "CLAUDE_PROFILES_SWITCH_CHECK_TIMEOUT"
-DEFAULTS = {TERM_WAIT_ENV: 15.0, LOCK_WAIT_ENV: 10.0, HERDR_TIMEOUT_ENV: 3600.0, CHECK_TIMEOUT_ENV: 60.0}
+HERDR_GRACE_ENV = "CLAUDE_PROFILES_SWITCH_HERDR_GRACE"
+WORKING_ROTATION_ENV = "CLAUDE_PROFILES_SWITCH_WORKING_ROTATION_S"
+WORKING_MANUAL_ENV = "CLAUDE_PROFILES_SWITCH_WORKING_MANUAL_S"
+DEFAULTS = {TERM_WAIT_ENV: 15.0, LOCK_WAIT_ENV: 10.0, HERDR_TIMEOUT_ENV: 7200.0, CHECK_TIMEOUT_ENV: 60.0,
+            HERDR_GRACE_ENV: 60.0, WORKING_ROTATION_ENV: 30.0, WORKING_MANUAL_ENV: 300.0}
 SID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-RESULT_KEYS = ("switched", "skipped", "failed", "untrusted")
+RESULT_KEYS = ("switched", "skipped", "failed", "untrusted", "live")
+AUTH_ENV_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+HOLD_FLAG = "--hold-pid"
+HERDR_REFUSED_HOLD = 8
+HERDR_REFUSED_LEGACY = 3
 HERDR_AGENT_CACHE = ("plugins", "cache", "herdr-agents", "herdr-agents")
 HERDR_AGENT_BIN = ("skills", "herdr-agent", "bin", "herdr-agent")
 PROMPT_CONTINUE = "Continue from where you stopped. The session was switched to the {target} profile."
 PROMPT_SUBAGENTS = ("Session relaunched on the {target} profile. For each live sub-agent listed in the session context "
                     "run herdr-agent wait <id> in the background; for one whose status is api_error run herdr-agent "
                     "send <id> --prompt continue --wait in the background instead. Then continue.")
+PROMPT_FALLBACK = "These sub-agents could not be switched and still run on the previous profile: {ids}."
+PROMPT_DEAD = ("These sub-agents could not be relaunched; resume them by hand with claude --resume <session id>: "
+               "{ids}.")
 POLL = 0.1
+PANE_POLL = 0.5
 
 
 class Refusal(Exception):
@@ -265,13 +277,33 @@ def _result(data, error: str | None = None) -> dict:
         for k in RESULT_KEYS:
             if isinstance(data.get(k), list):
                 out[k] = data[k]
+        if not isinstance(data.get("live"), list):
+            out["live"] = _ids(out["switched"]) + _ids(out["failed"])
     if error:
         out["error"] = error
     return out
 
 
+def _soft_run(argv: list[str], env: dict, timeout: float, grace: float):
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, env=env)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out, err, None
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+    try:
+        out, err = proc.communicate(timeout=grace)
+        return proc.returncode, out, err, "SIGTERM"
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        return proc.returncode, out, err, "SIGKILL"
+
+
 def run_herdr_switch(root_sid: str, config_dir: str, target_name: str | None, check: bool, env=None,
-                     agent: str | None = None, timeout: float | None = None) -> tuple[int, dict]:
+                     agent: str | None = None, timeout: float | None = None, hold_pid: int | None = None,
+                     working_timeout: float | None = None) -> tuple[int, dict]:
     env = dict(os.environ if env is None else env)
     if agent is None:
         agent = herdr_agent_for(env)
@@ -282,25 +314,78 @@ def run_herdr_switch(root_sid: str, config_dir: str, target_name: str | None, ch
         argv += ["--target-name", target_name]
     if check:
         argv.append("--check")
+    if hold_pid is not None:
+        argv += [HOLD_FLAG, str(hold_pid)]
+    if working_timeout is not None:
+        argv += ["--working-timeout", f"{working_timeout:g}"]
     argv.append("--json")
     if timeout is None:
         timeout = wait_setting(CHECK_TIMEOUT_ENV if check else HERDR_TIMEOUT_ENV, env)
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return 124, _result(None, f"herdr-agent switch-profile timed out after {timeout:g}s")
+        code, stdout, stderr, stopped = _soft_run(argv, env, timeout, wait_setting(HERDR_GRACE_ENV, env))
     except OSError as e:
         return 127, _result(None, f"cannot run {agent}: {e}")
+    if stopped:
+        return 124, _result(None, f"herdr-agent switch-profile timed out after {timeout:g}s (stopped with {stopped})")
     try:
-        data = json.loads(r.stdout)
+        data = json.loads(stdout)
     except ValueError:
         data = None
     if not isinstance(data, dict):
-        err = (r.stderr or r.stdout or "").strip()[-500:] or "no JSON output"
-        return (r.returncode if r.returncode >= 2 else 65), _result(None, err)
-    if r.returncode >= 2:
-        return r.returncode, _result(data, (r.stderr or "").strip()[-500:] or f"exit code {r.returncode}")
-    return r.returncode, _result(data)
+        err = (stderr or stdout or "").strip()[-500:] or "no JSON output"
+        return (code if code >= 2 else 65), _result(None, err)
+    if code >= 2:
+        reported = data.get("error") if isinstance(data.get("error"), str) else ""
+        return code, _result(data, (stderr or "").strip()[-500:] or reported.strip()[-500:] or f"exit code {code}")
+    return code, _result(data)
+
+
+def supports_hold(agent: str, env=None) -> bool:
+    try:
+        r = subprocess.run([agent, "switch-profile", "--help"], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, env=dict(os.environ if env is None else env), timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return HOLD_FLAG in f"{r.stdout}\n{r.stderr}"
+
+
+def release_tree(agent: str, root_sid: str, env=None) -> tuple[int, str]:
+    try:
+        r = subprocess.run([agent, "switch-profile", "--root", root_sid, "--release"], capture_output=True,
+                           text=True, stdin=subprocess.DEVNULL, env=dict(os.environ if env is None else env),
+                           timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return 127, str(e)
+    return r.returncode, (r.stderr or r.stdout or "").strip()[-300:]
+
+
+def _herdr(herdr: str, args: list[str], env=None, timeout: float = 15) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run([herdr, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              env=dict(os.environ if env is None else env), timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def pane_status(herdr: str, pane_id: str, env=None) -> str | None:
+    if not herdr or not pane_id:
+        return None
+    r = _herdr(herdr, ["pane", "get", pane_id], env)
+    if r is None or r.returncode != 0:
+        return None
+    try:
+        data = json.loads(r.stdout)
+    except ValueError:
+        return None
+    result = data.get("result") if isinstance(data, dict) else None
+    pane = result.get("pane") if isinstance(result, dict) else None
+    status = pane.get("agent_status") if isinstance(pane, dict) else None
+    return status if isinstance(status, str) and status else None
+
+
+def notify(herdr: str, title: str, body: str, env=None) -> bool:
+    r = _herdr(herdr, ["notification", "show", title, "--body", body, "--sound", "request"], env)
+    return r is not None and r.returncode == 0
 
 
 def _ids(items) -> list[str]:
@@ -313,12 +398,29 @@ def _ids(items) -> list[str]:
     return out
 
 
-def choose_prompt(target: str, switched: list, cont: bool) -> str:
-    if switched:
-        return PROMPT_SUBAGENTS.format(target=target)
-    if cont:
-        return PROMPT_CONTINUE.format(target=target)
-    return ""
+def choose_prompt(target: str, live: list, fallback_ids: list, dead_ids: list, cont: bool) -> str:
+    if live:
+        base = PROMPT_SUBAGENTS.format(target=target)
+    else:
+        base = PROMPT_CONTINUE.format(target=target) if cont else ""
+    parts = [base]
+    if live and fallback_ids:
+        parts.append(PROMPT_FALLBACK.format(ids=", ".join(map(str, fallback_ids))))
+    if dead_ids:
+        parts.append(PROMPT_DEAD.format(ids=", ".join(map(str, dead_ids))))
+    return " ".join(p for p in parts if p)
+
+
+def failed_ids(failed) -> tuple[list[str], list[str]]:
+    fallback, dead = [], []
+    for item in failed or []:
+        if not isinstance(item, dict) or item.get("id") is None:
+            continue
+        if item.get("dead") is True:
+            dead.append(str(item["id"]))
+        elif item.get("fallback"):
+            fallback.append(str(item["id"]))
+    return fallback, dead
 
 
 def lock_holder(session_id: str) -> int | None:
@@ -390,7 +492,12 @@ def detect_transport(pid: int, env=None) -> dict | None:
     return None
 
 
-def precheck(target: str, session_id: str, pid_raw: str, cont: bool, env=None) -> dict:
+def auth_warnings(env) -> list[str]:
+    return [f"{var} is set; it overrides the profile login, so the account may not change"
+            for var in AUTH_ENV_VARS if env.get(var)]
+
+
+def precheck(target: str, session_id: str, pid_raw: str, cont: bool, env=None, auto: bool = False) -> dict:
     env = dict(os.environ if env is None else env)
     if not session_id or not SID_RE.match(session_id):
         raise Refusal(f"bad session id {session_id!r}", 3)
@@ -398,7 +505,8 @@ def precheck(target: str, session_id: str, pid_raw: str, cont: bool, env=None) -
         raise Refusal(f"bad process id {pid_raw!r}", 3)
     pid = int(pid_raw)
     job = {"session_id": session_id, "target": target, "from": "", "pid": pid, "continue": bool(cont),
-           "transport": "", "subagents": 0}
+           "transport": "", "subagents": 0, "mode": "rotation" if auto else "manual",
+           "warnings": auth_warnings(env)}
     try:
         cfg = load()
     except CliError as e:
@@ -415,6 +523,9 @@ def precheck(target: str, session_id: str, pid_raw: str, cont: bool, env=None) -
     if transport is None:
         _refuse(job, f"Start the session with {cur['name']}-claude to use /switch-profile.")
     job.update(transport)
+    if env.get("HERDR_ENV") == "1":
+        job["root_pane_id"] = env.get("HERDR_PANE_ID") or ""
+        job["herdr"] = job.get("herdr") or shutil.which("herdr", path=env.get("PATH")) or ""
     if job["transport"] == "herdr-pane":
         argv = proc_argv(pid)
         if not argv:
@@ -428,7 +539,15 @@ def precheck(target: str, session_id: str, pid_raw: str, cont: bool, env=None) -
     holder = lock_busy(session_id)
     if holder:
         _refuse(job, f"a switch of session {session_id} is already running (pid {holder})")
+    if target != cfg.default:
+        pdir, shared = cfg.profile_dir(target), cfg.base_dir / "projects"
+        if not same_link(pdir / "projects", shared):
+            _refuse(job, f"{pdir / 'projects'} is not a link to the shared {shared}, so the session transcript "
+                         f"cannot be resumed there; run claude-profile ensure {target}")
     launch_dir = cfg.launch_dir(target)
+    ok, detail = auth.auth_status(launch_dir, env)
+    if not ok:
+        _refuse(job, f"profile {target} is not logged in ({detail}); run {target}-claude once and log in")
     job["config_dir"] = str(launch_dir) if launch_dir is not None else ""
     job["from_dir"] = str(cur["config_dir"])
     job["target_dir"] = str(cfg.profile_dir(target))
@@ -471,10 +590,11 @@ def start_worker(job: dict, env=None) -> int:
     return proc.pid
 
 
-def cmd_switch(target: str, session_id: str, pid_raw: str, cont: bool, as_json: bool, env=None) -> int:
+def cmd_switch(target: str, session_id: str, pid_raw: str, cont: bool, as_json: bool, env=None,
+               auto: bool = False) -> int:
     out = {"ok": False, "target": target or "", "from": "", "transport": "", "subagents": 0}
     try:
-        job = precheck(target, session_id, pid_raw, cont, env)
+        job = precheck(target, session_id, pid_raw, cont, env, auto)
         previous = rotation.note_switch(session_id, target)
         try:
             start_worker(job, env)
@@ -484,17 +604,25 @@ def cmd_switch(target: str, session_id: str, pid_raw: str, cont: bool, as_json: 
     except Refusal as e:
         job = e.job or {}
         out.update({"from": job.get("from", ""), "transport": job.get("transport", ""), "error": str(e)})
+        if job.get("warnings"):
+            out["warnings"] = job["warnings"]
         if as_json:
             print(json.dumps(out), flush=True)
         else:
             print(f"claude-profile: {e}", file=sys.stderr)
+            for w in job.get("warnings") or []:
+                print(f"claude-profile: warning: {w}", file=sys.stderr)
         return e.code
     out.update({"ok": True, "from": job["from"], "transport": job["transport"], "subagents": job["subagents"]})
+    if job.get("warnings"):
+        out["warnings"] = job["warnings"]
     if as_json:
         print(json.dumps(out), flush=True)
     else:
         print(f"switching session {session_id} from {job['from']} to {target} ({job['transport']}, "
               f"{job['subagents']} sub-agents)", flush=True)
+        for w in job.get("warnings") or []:
+            print(f"claude-profile: warning: {w}", file=sys.stderr)
     return 0
 
 
@@ -506,9 +634,16 @@ class Worker:
         self.sid = job["session_id"]
         self.pid = int(job["pid"])
         self.term_wait = wait_setting(TERM_WAIT_ENV, self.env)
+        self.agent = job.get("herdr_agent") or ""
+        self.held = False
 
     def log(self, msg: str) -> None:
         log(self.sid, msg)
+
+    @property
+    def working_timeout(self) -> float:
+        name = WORKING_ROTATION_ENV if self.job.get("mode") == "rotation" else WORKING_MANUAL_ENV
+        return wait_setting(name, self.env)
 
     def claim(self) -> bool:
         end = time.monotonic() + wait_setting(LOCK_WAIT_ENV, self.env)
@@ -526,13 +661,43 @@ class Worker:
         if not self.claim():
             return 1
         try:
-            return self.switch()
-        except Exception:
-            self.log("worker failed:\n" + traceback.format_exc().rstrip())
-            return 1
+            try:
+                rc = self.switch()
+            except Exception:
+                self.log("worker failed:\n" + traceback.format_exc().rstrip())
+                rc = 1
+            if rc != 0:
+                self.notify_failure(rc)
+            return rc
         finally:
+            self.release_tree()
             release_lock(self.sid, os.getpid())
             self.log("lock released")
+
+    def release_tree(self) -> None:
+        if not self.held:
+            return
+        try:
+            code, msg = release_tree(self.agent, self.sid, self.env)
+        except Exception as e:
+            code, msg = 1, str(e)
+        if code == 0:
+            self.log(f"herdr-agent tree marker of {self.sid} released")
+        else:
+            self.log(f"error: herdr-agent switch-profile --release exited {code}: {msg}")
+
+    def notify_failure(self, rc: int) -> None:
+        job = self.job
+        if self.env.get("HERDR_ENV") != "1":
+            return
+        herdr = job.get("herdr") or shutil.which("herdr", path=self.env.get("PATH")) or ""
+        body = (f"Session {self.sid}: switch {job.get('from')} -> {job.get('target')} failed (exit {rc}); "
+                f"see {log_path(self.sid)}")
+        try:
+            shown = bool(herdr) and notify(herdr, "Profile switch failed", body, self.env)
+        except Exception:
+            shown = False
+        self.log(f"notified: {body}" if shown else f"error: cannot show the herdr notification: {body}")
 
     def switch(self) -> int:
         job = self.job
@@ -541,25 +706,69 @@ class Worker:
         self.log(f"copied {len(copied)} per-session files from {job['from_dir']} to {job['target_dir']}")
         sessions.record(self.sid, target)
         self.log(f"session {self.sid} recorded as {target}")
-        code, data = run_herdr_switch(self.sid, job["config_dir"], target, False, self.env,
-                                      job.get("herdr_agent") or "")
+        extra = {}
+        refused_code = HERDR_REFUSED_LEGACY
+        if self.agent:
+            if supports_hold(self.agent, self.env):
+                extra = {"hold_pid": os.getpid(), "working_timeout": self.working_timeout}
+                self.held = True
+                refused_code = HERDR_REFUSED_HOLD
+            else:
+                self.log(f"{self.agent} does not support {HOLD_FLAG}; calling it without {HOLD_FLAG}, "
+                         f"--working-timeout and --release")
+        code, data = run_herdr_switch(self.sid, job["config_dir"], target, False, self.env, self.agent, **extra)
         switched, failed = _ids(data["switched"]), _ids(data["failed"])
+        live = _ids(data["live"])
+        fallback, dead = failed_ids(data["failed"])
+        if code == refused_code:
+            self.held = False
+            self.log(f"herdr-agent switch-profile refused (exit {code}): {data.get('error', '')}; "
+                     f"the root session is left on {job['from']}")
+            sessions.record(self.sid, job["from"])
+            return 2
         if code not in (0, 1) or data.get("error"):
             self.log(f"herdr-agent switch-profile failed (exit {code}): {data.get('error', '')}; "
                      f"the root session is left on {job['from']}")
             sessions.record(self.sid, job["from"])
             return 2
         self.log(f"sub-agents: {len(switched)} switched {switched}, {len(failed)} failed {data['failed']}, "
-                 f"{len(data['skipped'])} skipped")
-        prompt = choose_prompt(target, switched, bool(job.get("continue")))
+                 f"{len(data['skipped'])} skipped; live {live}, on the previous profile {fallback}, dead {dead}")
+        prompt = choose_prompt(target, live, fallback, dead, bool(job.get("continue")))
         if job["transport"] == "supervisor":
             rc = self.via_supervisor(switched, failed, prompt)
         else:
             rc = self.via_herdr_pane(prompt)
-        if rc != 0:
+        if rc == 5:
+            self.log(f"the root session was relaunched on {job['from']}, not on {target}")
+        elif rc != 0:
             sessions.record(self.sid, job["from"])
             self.log(f"root relaunch did not happen (exit {rc}); session {self.sid} re-recorded as {job['from']}")
         return rc
+
+    def wait_root_turn(self) -> None:
+        pane, herdr = self.job.get("root_pane_id") or "", self.job.get("herdr") or ""
+        if not pane or not herdr:
+            self.log("the root pane is unknown (no HERDR_PANE_ID or herdr); not waiting for the root turn")
+            return
+        limit = self.working_timeout
+        end = time.monotonic() + limit
+        waited = False
+        while True:
+            status = pane_status(herdr, pane, self.env)
+            if status is None:
+                self.log(f"cannot read the status of root pane {pane}; not waiting for the root turn")
+                return
+            if status != "working":
+                if waited:
+                    self.log(f"root pane {pane} is {status}; the root turn ended")
+                return
+            if not waited:
+                self.log(f"root pane {pane} is working; waiting up to {limit:g}s for the turn to end")
+                waited = True
+            if time.monotonic() >= end:
+                self.log(f"root pane {pane} is still working after {limit:g}s; switching anyway")
+                return
+            time.sleep(PANE_POLL)
 
     def request(self, switched: list[str], failed: list[str], prompt: str) -> dict:
         return {"version": 1, "session_id": self.sid, "target": self.job["target"],
@@ -600,10 +809,18 @@ class Worker:
         self.log(f"error: process {self.pid} is still running after two SIGTERMs; giving up")
         return False
 
+    def still_supervised(self) -> bool:
+        if self.supervised():
+            return True
+        if not pid_alive(self.pid):
+            self.log(f"process {self.pid} is gone; the root session is not relaunched")
+        return False
+
     def via_supervisor(self, switched: list[str], failed: list[str], prompt: str) -> int:
-        if not self.supervised():
-            if not pid_alive(self.pid):
-                self.log(f"process {self.pid} is gone; the root session is not relaunched")
+        if not self.still_supervised():
+            return 3
+        self.wait_root_turn()
+        if not self.still_supervised():
             return 3
         path = request_path(self.pid)
         write_json(path, self.request(switched, failed, prompt))
@@ -615,6 +832,20 @@ class Worker:
             self.log(f"removed {path}")
         return 3
 
+    def pane_run(self, cmd: str) -> bool:
+        job = self.job
+        self.log(f"herdr pane run {job['pane_id']} {cmd}")
+        try:
+            r = subprocess.run([job["herdr"], "pane", "run", job["pane_id"], cmd], capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL, env=self.env, timeout=30)
+        except (OSError, subprocess.SubprocessError) as e:
+            self.log(f"error: herdr pane run failed: {e}")
+            return False
+        if r.returncode != 0:
+            self.log(f"error: herdr pane run exited {r.returncode}: {(r.stderr or r.stdout).strip()[-500:]}")
+            return False
+        return True
+
     def via_herdr_pane(self, prompt: str) -> int:
         job = self.job
         argv = job.get("argv") or []
@@ -625,20 +856,25 @@ class Worker:
                 return False
             return True
 
-        if not argv or not self.terminate(same_process):
+        if not argv:
             return 3
-        cmd = pane_command(job["target"], self.sid, claude_args(argv), prompt, job.get("cwd", ""))
-        self.log(f"herdr pane run {job['pane_id']} {cmd}")
-        try:
-            r = subprocess.run([job["herdr"], "pane", "run", job["pane_id"], cmd], capture_output=True, text=True,
-                               stdin=subprocess.DEVNULL, env=self.env, timeout=30)
-        except (OSError, subprocess.SubprocessError) as e:
-            self.log(f"error: herdr pane run failed: {e}")
-            return 4
-        if r.returncode != 0:
-            self.log(f"error: herdr pane run exited {r.returncode}: {(r.stderr or r.stdout).strip()[-500:]}")
-            return 4
-        return 0
+        if pid_alive(self.pid) and proc_argv(self.pid) == argv:
+            self.wait_root_turn()
+        if not self.terminate(same_process):
+            return 3
+        args, cwd = claude_args(argv), job.get("cwd", "")
+        if self.pane_run(pane_command(job["target"], self.sid, args, prompt, cwd)):
+            return 0
+        origin = job["from"]
+        self.log(f"relaunch on {job['target']} failed; relaunching the root session on {origin}")
+        if self.pane_run(pane_command(origin, self.sid, args, prompt, cwd)):
+            sessions.record(self.sid, origin)
+            rotation.note_switch(self.sid, origin)
+            self.log(f"session {self.sid} re-recorded as {origin}")
+            return 5
+        self.log(f"error: the root session was relaunched on neither {job['target']} nor {origin}; "
+                 f"resume it by hand with {origin}-claude --resume {self.sid}")
+        return 4
 
 
 def pane_command(target: str, session_id: str, args: list[str], prompt: str, cwd: str) -> str:

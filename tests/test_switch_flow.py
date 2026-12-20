@@ -17,6 +17,9 @@ TIMEOUT = 40
 FAKE_CLAUDE = r'''#!@PYTHON@
 import json, os, signal, subprocess, sys, time
 
+if sys.argv[1:3] == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True, "loginExpiresAt": None}))
+    sys.exit(0)
 KEYS = ("CLAUDE_CONFIG_DIR", "CLAUDE_PROFILES_SUPERVISOR_PID", "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG")
 events = os.environ["FAKE_EVENTS"]
 
@@ -73,10 +76,14 @@ FAKE_HERDR_AGENT = r'''#!@PYTHON@
 import json, os, sys
 
 argv = sys.argv[1:]
+kind = "ha-help" if "--help" in argv else "ha-release" if "--release" in argv else "herdr-agent"
 with open(os.environ["FAKE_EVENTS"], "a") as f:
-    f.write(json.dumps({"event": "herdr-agent", "argv": argv}) + "\n")
-print(json.dumps({"switched": [{"id": "agent-a1", "session_id": "sub-1"}], "skipped": [], "failed": [],
-                  "untrusted": []}))
+    f.write(json.dumps({"event": kind, "argv": argv}) + "\n")
+if kind == "ha-help":
+    print("usage: herdr-agent switch-profile --root ROOT [--hold-pid PID] [--working-timeout S] [--release]")
+elif kind == "herdr-agent":
+    print(json.dumps({"switched": [{"id": "agent-a1", "session_id": "sub-1"}], "skipped": [], "failed": [],
+                      "untrusted": [], "live": ["agent-a1"]}))
 '''
 
 
@@ -110,7 +117,7 @@ class SwitchFlowTests(ProfileCase):
         self.plan_file = self.tmp / "plan.json"
         os.environ.update({"PATH": f"{self.bin}:{self.fake}:/usr/bin:/bin", "FAKE_EVENTS": str(self.events_file),
                            "FAKE_PLAN": str(self.plan_file), switch.TERM_WAIT_ENV: "5",
-                           switch.LOCK_WAIT_ENV: "5"})
+                           switch.LOCK_WAIT_ENV: "5", "CLAUDE_PROFILES_SWITCH_FALLBACK_S": "0"})
         self.run_cli("init", "--default", "personal")
         self.run_cli("add", "work")
         self.work = self.home / ".claude-work"
@@ -247,6 +254,10 @@ class SwitchFlowTests(ProfileCase):
         self.assertIn("--check", calls[0])
         self.assertNotIn("--check", calls[1])
         self.assertEqual(calls[1][:5], ["switch-profile", "--root", SID, "--config-dir", ""])
+        self.assertEqual(calls[1][calls[1].index("--working-timeout") + 1], "300")
+        self.assertNotEqual(calls[1][calls[1].index("--hold-pid") + 1], str(os.getpid()))
+        self.assertEqual([r["argv"] for r in self.events("ha-release")],
+                         [["switch-profile", "--root", SID, "--release"]])
 
     def test_refused_without_launcher(self):
         sessions.record(SID, "work")

@@ -12,7 +12,7 @@ from _base import BIN, ProfileCase
 from test_mod_cli_contract import (BIND_FIELDS, BINDINGS_FIELDS, LIMITS_REPORT_FIELDS, OK_FIELDS,
                                    ROTATION_NEXT_FIELDS, UNBIND_FIELDS)
 
-from claude_profiles import switch
+from claude_profiles import auth, switch
 from claude_profiles.config import load
 
 ROOT_SID = "f1a3b623-f4b4-4437-bc2f-597e8cdebc69"
@@ -45,7 +45,11 @@ class RotationCliContract(ProfileCase):
         fake = self.tmp / "fakebin"
         fake.mkdir()
         (fake / "python3").symlink_to(sys.executable)
+        claude = fake / "fake-claude"
+        claude.write_text("#!/bin/sh\necho '{\"loggedIn\": true, \"loginExpiresAt\": null}'\n")
+        claude.chmod(0o755)
         os.environ["PATH"] = f"{self.bin}:{fake}:/usr/bin:/bin"
+        os.environ[auth.CLAUDE_BIN_ENV] = str(claude)
         self.sleeper = subprocess.Popen(["sleep", "30"])
         self.addCleanup(self.sleeper.wait)
         self.addCleanup(self.sleeper.kill)

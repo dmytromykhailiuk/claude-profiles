@@ -10,7 +10,7 @@ from unittest import mock
 
 from _base import BIN, ProfileCase
 
-from claude_profiles import supervisor
+from claude_profiles import supervisor, switch
 
 TIMEOUT = 20
 
@@ -319,7 +319,8 @@ class SupervisorProcessTests(ProfileCase):
         cwd.mkdir()
         req = request("S1", "personal", "Continue now", switched=["a1"], failed=["b2"])
         args = ["--add-dir", "a", "b", "--resume", "old", "-c", "--model", "opus", "original prompt"]
-        p = self.start("work", *args, plan=[{"request": req}, {"exit": 5}], cwd=cwd)
+        p = self.start("work", *args, plan=[{"request": req}, {"exit": 5}], cwd=cwd,
+                       env={"CLAUDE_PROFILES_SWITCH_FALLBACK_S": "0"})
         rc, _, err = self.finish(p)
         self.assertEqual(rc, 5, err)
         first, second = self.records()
@@ -434,6 +435,110 @@ class SupervisorProcessTests(ProfileCase):
         self.assertEqual(rc, 0)
         self.assertEqual([json.loads(x) for x in self.events.read_text().splitlines()], [{"resumed": child}])
         self.assertEqual(len(self.records()), 1)
+
+    def _binding(self, sid):
+        path = self.state / "rotation" / f"{sid}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"session_id": sid, "profiles": ["work", "personal"],
+                                    "last_target": "personal", "last_switch_at": "2026-12-18T10:00:00+00:00"}))
+        return path
+
+    def _sessions(self):
+        path = self.state / "sessions.jsonl"
+        return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+    def test_early_failure_after_switch_falls_back_to_previous_profile(self):
+        binding = self._binding("S1")
+        req = request("S1", "personal", "Continue now", frm="work")
+        p = self.start("work", "--model", "opus", "hi",
+                       plan=[{"request": req}, {"exit": 5}, {"exit": 0}])
+        rc, _, err = self.finish(p)
+        self.assertEqual(rc, 0, err)
+        first, second, third = self.records()
+        self.assertIsNone(second["env"]["CLAUDE_CONFIG_DIR"])
+        self.assertEqual(third["argv"], ["--resume", "S1", "--model", "opus",
+                                         "Relaunching on the personal profile failed; the session was resumed on the"
+                                         " previous profile work. Continue now"])
+        self.assertEqual(third["env"], {"CLAUDE_CONFIG_DIR": self.work_dir,
+                                        "CLAUDE_PROFILES_SUPERVISOR_PID": str(p.pid),
+                                        "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"})
+        self.assertEqual(third["ppid"], p.pid)
+        self.assertEqual(self._sessions()[-1]["session_id"], "S1")
+        self.assertEqual(self._sessions()[-1]["profile"], "work")
+        self.assertEqual(json.loads(binding.read_text())["last_target"], "work")
+        log = (self.state / "switch" / "S1.log").read_text()
+        self.assertIn("supervisor fallback", log)
+        self.assertIn("previous profile work", log)
+        self.assertIn("claude exited with code 5", err)
+        self.assertIn("resuming session S1 on the previous profile work", err)
+
+    def test_fallback_prompt_names_the_previous_profile_and_keeps_sub_agent_part(self):
+        sub = switch.PROMPT_SUBAGENTS.format(target="personal")
+        ids = switch.PROMPT_FALLBACK.format(ids="a2")
+        head = ("Relaunching on the personal profile failed; the session was resumed on the previous profile work.")
+        for prompt, expected in (
+                (sub + " " + ids, head + sub[sub.index(".") + 1:] + " " + ids),
+                (switch.PROMPT_CONTINUE.format(target="personal"), head + " Continue from where you stopped."),
+                ("", "")):
+            last = {"session_id": "S1", "target": "personal", "from": "work", "prompt": prompt}
+            self.assertEqual(supervisor.fallback_prompt(last), expected)
+
+    def test_fallback_relaunch_argv_carries_the_fallback_prompt(self):
+        sub = switch.PROMPT_SUBAGENTS.format(target="personal") + " " + switch.PROMPT_FALLBACK.format(ids="a2")
+        p = self.start("work", "--model", "opus",
+                       plan=[{"request": request("S1", "personal", sub, frm="work")}, {"exit": 5}, {"exit": 0}])
+        rc, _, err = self.finish(p)
+        self.assertEqual(rc, 0, err)
+        first, second, third = self.records()
+        self.assertEqual(second["argv"][-1], sub)
+        prompt = third["argv"][-1]
+        self.assertTrue(prompt.startswith("Relaunching on the personal profile failed; the session was resumed on"
+                                          " the previous profile work."), prompt)
+        self.assertIn("herdr-agent wait <id>", prompt)
+        self.assertIn(switch.PROMPT_FALLBACK.format(ids="a2"), prompt)
+        self.assertNotIn("Session relaunched on the personal profile", prompt)
+
+    def test_second_early_failure_does_not_fall_back_again(self):
+        p = self.start("work", plan=[{"request": request("S1", "personal", frm="work")}, {"exit": 5}, {"exit": 6},
+                                     {"exit": 0}])
+        rc, _, err = self.finish(p)
+        self.assertEqual(rc, 6, err)
+        self.assertEqual(len(self.records()), 3)
+        self.assertEqual(err.count("previous profile"), 1)
+
+    def test_late_failure_after_switch_exits_normally(self):
+        binding = self._binding("S1")
+        p = self.start("work", plan=[{"request": request("S1", "personal", frm="work")},
+                                     {"sleep": 0.6, "exit": 5}, {"exit": 0}],
+                       env={"CLAUDE_PROFILES_SWITCH_FALLBACK_S": "0.3"})
+        rc, _, err = self.finish(p)
+        self.assertEqual(rc, 5, err)
+        self.assertEqual(len(self.records()), 2)
+        self.assertNotIn("previous profile", err)
+        self.assertEqual(json.loads(binding.read_text())["last_target"], "personal")
+        self.assertFalse((self.state / "switch" / "S1.log").exists())
+
+    def test_clean_exit_after_switch_does_not_fall_back(self):
+        p = self.start("work", plan=[{"request": request("S1", "personal", frm="work")}, {"exit": 0}, {"exit": 9}])
+        rc, _, err = self.finish(p)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.records()), 2)
+        self.assertNotIn("previous profile", err)
+
+    def test_early_failure_without_switch_does_not_fall_back(self):
+        p = self.start("work", plan=[{"exit": 5}, {"exit": 0}])
+        rc, _, err = self.finish(p)
+        self.assertEqual(rc, 5, err)
+        self.assertEqual(len(self.records()), 1)
+
+    def test_user_signal_after_switch_does_not_fall_back(self):
+        p = self.start("work", plan=[{"request": request("S1", "personal", frm="work")}, {"sleep": 30}, {"exit": 0}])
+        wait_for(lambda: len(self.records()) == 2, what="relaunched claude start")
+        os.kill(p.pid, signal.SIGTERM)
+        rc, _, err = self.finish(p)
+        self.assertEqual(rc, 128 + signal.SIGTERM, err)
+        self.assertEqual(len(self.records()), 2)
+        self.assertNotIn("previous profile", err)
 
     def test_unknown_profile(self):
         p = self.start("ghost", plan=[{"exit": 0}])

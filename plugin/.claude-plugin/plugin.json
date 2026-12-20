@@ -1,6 +1,6 @@
 {
   "name": "switch-profile",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "/switch-profile: move the running session and its Herdr sub-agents to another claude-profiles profile",
   "author": { "name": "Dmytro Mykhailiuk" },
   "license": "MIT",

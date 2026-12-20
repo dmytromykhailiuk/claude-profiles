@@ -35,6 +35,16 @@ The installer copies the repo to `${XDG_DATA_HOME:-~/.local/share}/claude-profil
 | `CLAUDE_PROFILES_SOURCE` | Install from this local checkout instead of downloading. |
 | `CLAUDE_PROFILES_TARBALL_URL` | Download this tarball instead of the `main` branch archive. |
 
+Environment variables read at run time:
+
+| Variable | Effect |
+|---|---|
+| `CLAUDE_PROFILES_CLAUDE_BIN` | The `claude` binary used for the login check (`claude auth status --json`); default is `claude` from `PATH`. |
+| `CLAUDE_PROFILES_SWITCH_FALLBACK_S` | Seconds after a switch within which a failed `claude` start falls back to the previous profile (default 30). |
+| `CLAUDE_PROFILES_SWITCH_WORKING_ROTATION_S` | How long a rotation switch waits for a running turn (default 30). |
+| `CLAUDE_PROFILES_SWITCH_WORKING_MANUAL_S` | How long a manual `/switch-profile` waits for a running turn (default 300). |
+| `CLAUDE_PROFILES_SWITCH_HERDR_TIMEOUT` | Seconds the `herdr-agent switch-profile` step may take (default 7200). On expiry it gets SIGTERM, then SIGKILL after `CLAUDE_PROFILES_SWITCH_HERDR_GRACE` seconds (default 60). |
+
 ## Quick start
 
 ```
@@ -64,7 +74,7 @@ dir the default profile also runs with `CLAUDE_CONFIG_DIR` set.
 | `record SESSION_ID` / `of SESSION_ID` / `cmd SESSION_ID` | Session log: record, look up, print the resume command. |
 | `setup [--statusline full\|tag\|none] [--plugin] [--force] [--dry-run] [--uninstall]` | Install the SessionStart hook, the status line and (`--plugin`) the `/switch-profile` plugin. |
 | `run NAME -- ARGS` | Run `claude` for a profile under the switch supervisor; the `<name>-claude` commands call this. |
-| `switch TARGET --session SID --pid PID [--continue] [--json]` | Move a running session to another profile (what `/switch-profile` calls). |
+| `switch TARGET --session SID --pid PID [--continue] [--rotation] [--json]` | Move a running session to another profile (what `/switch-profile` calls). `--rotation` marks a switch made by profile rotation: it waits at most 30 s, not 300 s, for running turns. |
 | `bind --session SID --pid PID NAME... [--cwd DIR] [--json]` | Bind a profile set to a session for rotation (what `/bind-profiles` calls). |
 | `unbind --session SID [--json]` | Remove the session's binding. |
 | `bindings [--session SID] [--json]` | Show one session's binding, or all bindings. |
@@ -140,6 +150,30 @@ How it works:
   The supervisor starts it again as `claude --resume <session-id>` under the new profile.
 - With sub-agents the command says `Switching <N> sub-agents first; this can take a few minutes. Do not type in this
   session.` The worker log is `<state>/switch/<session-id>.log`.
+- Before anything is stopped, `claude-profile switch` runs `claude auth status --json` for the target profile and
+  refuses with `profile <name> is not logged in (<detail>); run <name>-claude once and log in` when it is not logged
+  in or the login expires within 5 minutes. It also refuses when the target profile's `projects` is not a link to the
+  shared `projects`, because the session transcript could not be resumed there; run `claude-profile ensure <name>`.
+- If `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` is set in the session, it overrides the
+  profile's login and the account may not change. `switch --json` then carries it in `warnings`, and the mod adds the
+  warning to its message.
+- The worker waits for the turn that is running to end before it stops the root: up to 300 s for a manual
+  `/switch-profile`, up to 30 s for a rotation switch (`--rotation`). It reads the root pane's status from Herdr
+  (`herdr pane get`), so this needs `HERDR_ENV=1`; a pane that is blocked on a dialog is not waited for.
+- While the tree switches, `herdr-agent` holds a marker for the session tree until the root has been relaunched.
+  `herdr-agent run` of an agent that is still on the old profile is refused with exit 2
+  (`a profile switch of this session tree is in progress`); run it again after the relaunch prompt. This needs a
+  herdr-agents version with `switch-profile --hold-pid` (0.6.3 or newer); with an older one the worker logs it and
+  switches without the marker.
+- After the restart, the root is told which sub-agents are alive and should be waited for again. Sub-agents that
+  could not be switched but still run on the previous profile are named too, and so are those that could not be
+  relaunched at all (resume them by hand with `claude --resume <session id>`).
+- Fallback: if the relaunched `claude` exits with a non-zero code within 30 s of the switch, with no new switch
+  request and without a signal from you, the supervisor starts `claude --resume <session-id>` once more on the
+  previous profile with the same prompt, records the session under it, rebinds rotation to it and writes a line to the
+  worker log and stderr. There is no second fallback. In a Herdr pane, if relaunching on the target fails, the worker
+  relaunches on the previous profile the same way.
+- If the worker fails, it logs the reason and, inside Herdr, shows a `Profile switch failed` notification.
 - A session started without the supervisor (plain `claude`, or an older launcher) is relaunched in its Herdr pane when
   it runs inside Herdr; elsewhere the command refuses with `Start the session with <name>-claude to use /switch-profile.`
 
@@ -192,6 +226,8 @@ Limitations and risks:
   `error_cooldown_seconds` (15 minutes by default), not until the window resets.
 - Sub-agents that stopped on an API error continue after a switch only with herdr-agents 0.6.2 or newer; older
   versions leave them waiting.
+- A rotation switch waits only 30 s for the turn that is running, so a longer turn is aborted and continued after the
+  restart (`--continue`).
 - Binding files are small and are not removed automatically; `off` deletes them.
 - The `claude plugin test` behaviour tests of the mod run locally only, not in CI.
 - Rotating between several subscriptions to get around limits may conflict with Anthropic's terms of use for

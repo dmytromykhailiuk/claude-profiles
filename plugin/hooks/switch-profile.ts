@@ -10,6 +10,7 @@ type SwitchResult = {
   from: string
   transport: 'supervisor' | 'herdr-pane'
   subagents: number
+  warnings?: string[]
   error?: string
 }
 
@@ -75,7 +76,7 @@ export async function runSwitch($: EngineInterface, target: string, { auto }: { 
     }
   }
 
-  const argv = ['switch', target, '--session', sid, '--pid', pid, ...(cont ? ['--continue'] : []), '--json']
+  const argv = ['switch', target, '--session', sid, '--pid', pid, ...(cont ? ['--continue'] : []), ...(auto ? ['--rotation'] : []), '--json']
   let r: ProcessRunResult
   try {
     r = await cli(argv, 120_000)
@@ -85,17 +86,24 @@ export async function runSwitch($: EngineInterface, target: string, { auto }: { 
   const result = parse<SwitchResult>(r)
   if (!result || typeof result.ok !== 'boolean') return refuse(failure('switch', r))
   const aborted = running && cont ? 'The turn was aborted. ' : ''
+  const warnings = Array.isArray(result.warnings) ? result.warnings.filter(w => typeof w === 'string' && w) : []
+  const warned = (text: string) => (warnings.length > 0 ? `${text} Warning: ${warnings.join(' ')}` : text)
   if (!result.ok) {
     const error = result.error || `exit ${r.exitCode}`
-    return { ok: false, text: `${aborted}Cannot switch to ${target}: ${error}`, error }
+    return { ok: false, text: warned(`${aborted}Cannot switch to ${target}: ${error}`), error }
   }
   if (result.subagents > 0) {
     return {
       ok: true,
-      text: `Switching ${result.subagents} sub-agents first; this can take a few minutes. Do not type in this session.`,
+      text: warned(
+        `Switching ${result.subagents} sub-agents first; this can take a few minutes. Do not type in this session.`,
+      ),
     }
   }
-  return { ok: true, text: `Switching from ${result.from} to ${result.target}; this session restarts in a moment.` }
+  return {
+    ok: true,
+    text: warned(`Switching from ${result.from} to ${result.target}; this session restarts in a moment.`),
+  }
 }
 
 async function switchProfile($: EngineInterface, args: string): Promise<string> {

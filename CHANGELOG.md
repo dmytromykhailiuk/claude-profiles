@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.1 — 2026-12-20
+
+- `claude-profile switch` checks the target profile's login (`claude auth status --json`, 15 s timeout) before it stops
+  anything and refuses with `profile <name> is not logged in (...)`. `CLAUDE_PROFILES_CLAUDE_BIN` picks the binary.
+- It also refuses when the target profile's `projects` is not a link to the shared `projects`.
+- Fallback: when `claude` exits with a non-zero code within `CLAUDE_PROFILES_SWITCH_FALLBACK_S` (30 s) of a switch, the
+  supervisor resumes the session once on the previous profile and rebinds rotation to it. In a Herdr pane the worker
+  does the same when the relaunch on the target fails. The fallback prompt says the relaunch on the target failed and
+  the session runs on the previous profile, and keeps the sub-agent instructions.
+- `switch --rotation` (passed by the mod for rotation switches): the worker waits 30 s instead of 300 s for the running
+  turn (`CLAUDE_PROFILES_SWITCH_WORKING_ROTATION_S`, `..._MANUAL_S`), reading the root pane's status from Herdr.
+- The worker holds the herdr-agents tree marker (`switch-profile --hold-pid`, `--release`, `--working-timeout`) until
+  the root is relaunched, so new sub-agents are refused instead of starting on the old profile. It detects older
+  herdr-agents without these flags and calls them as before.
+- The prompt after the restart names live, still-on-the-previous-profile and dead sub-agents; the result has a `live`
+  list (computed from `switched` and `failed` for an older herdr-agents).
+- `switch --json` and the `/switch-profile` message carry `warnings` when `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`
+  or `CLAUDE_CODE_OAUTH_TOKEN` overrides the profile login.
+- A failed worker shows a Herdr notification and logs the reason. The `herdr-agent switch-profile` timeout is 7200 s
+  by default and ends with SIGTERM, then SIGKILL after `CLAUDE_PROFILES_SWITCH_HERDR_GRACE` (60 s). A `herdr-agent`
+  refusal (exit 8, or 3 for an older one) is logged as a refusal and sends no `--release`, since it leaves no marker.
+
 ## 0.3.0 — 2026-12-19
 
 - `/bind-profiles [NAME...|off|status]`: bind a set of profiles to a session; when the current profile hits its 5-hour

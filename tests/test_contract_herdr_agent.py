@@ -14,7 +14,7 @@ FAKES = SIBLING / "tests" / "fakes"
 FAKE_HERDR = FAKES / "herdr"
 
 SCRUB_PREFIXES = ("HERDR_", "CLAUDE_", "ANTHROPIC_")
-KEYS = ("switched", "skipped", "failed", "untrusted")
+KEYS = ("switched", "skipped", "failed", "untrusted", "live")
 
 
 @unittest.skipUnless(AGENT_BIN.is_file() and FAKE_HERDR.is_file(), "sibling herdr-agents checkout not found")

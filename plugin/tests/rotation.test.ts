@@ -123,9 +123,9 @@ test('a switch tick aborts the running turn without a dialog and switches with -
   await start($)
   await $.turn.start({ text: 'work on it', turnId: 'T1' })
   await clock.advance(15_000)
-  expect(w.lines()).toContain('switch personal --session S1 --pid 42 --continue --json')
+  expect(w.lines()).toContain('switch personal --session S1 --pid 42 --continue --rotation --json')
   expect(w.aborted).toEqual(['T1'])
-  expect(w.events.indexOf('abort T1')).toBeLessThan(w.events.indexOf('switch personal --session S1 --pid 42 --continue --json'))
+  expect(w.events.indexOf('abort T1')).toBeLessThan(w.events.indexOf('switch personal --session S1 --pid 42 --continue --rotation --json'))
   expect(w.asked).toHaveLength(0)
   expect(w.toasts.some(t => t.includes('Switching from work to personal'))).toBe(true)
 })
@@ -280,6 +280,46 @@ test('/switch-profile personal switches without a picker', async ($: any, on) =>
   expect(w.asked).toHaveLength(0)
   expect(w.lines()).toContain('switch personal --session S1 --pid 42 --json')
   expect(out.text).toContain('Switching from work to personal')
+})
+
+test('/switch-profile appends the warnings of the switch result to its text', async ($: any, on) => {
+  const warning = 'ANTHROPIC_API_KEY is set; it overrides the profile login, so the account may not change'
+  const w = world(on, {
+    list: TWO,
+    current: { name: 'work' },
+    switch: { ...switched('personal'), warnings: [warning] },
+  })
+  const out = await $.command.run({ command: 'switch-profile', args: 'personal' })
+  expect(w.lines()).toContain('switch personal --session S1 --pid 42 --json')
+  expect(out.text).toContain('Switching from work to personal')
+  expect(out.text).toContain(warning)
+})
+
+test('/switch-profile keeps the warnings when the switch is refused', async ($: any, on) => {
+  const warning = 'CLAUDE_CODE_OAUTH_TOKEN is set; it overrides the profile login, so the account may not change'
+  world(on, {
+    list: TWO,
+    current: { name: 'work' },
+    switch: { exitCode: 3, json: { ok: false, error: 'profile personal is not logged in', warnings: [warning] } },
+  })
+  const out = await $.command.run({ command: 'switch-profile', args: 'personal' })
+  expect(out.text).toContain('Cannot switch to personal: profile personal is not logged in')
+  expect(out.text).toContain(warning)
+})
+
+test('a rotation switch passes --rotation and shows the warnings in its toast', async ($: any, on) => {
+  const clock = mock.clock(on)
+  const warning = 'ANTHROPIC_AUTH_TOKEN is set; it overrides the profile login, so the account may not change'
+  const w = world(on, {
+    bindings: bindings(true),
+    'rotation next': next('switch', { candidates: ['personal'] }),
+    list: TWO,
+    switch: { ...switched('personal'), warnings: [warning] },
+  })
+  await start($)
+  await clock.advance(15_000)
+  expect(w.lines()).toContain('switch personal --session S1 --pid 42 --continue --rotation --json')
+  expect(w.toasts.some(t => t.includes(warning))).toBe(true)
 })
 
 test('/switch-profile nope lists the profiles and does not switch', async ($: any, on) => {
