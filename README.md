@@ -182,9 +182,15 @@ Limitations:
 - Built-in Agent-tool sub-agents, background Bash commands and workflows of the root session do not survive the
   restart; Claude Code cannot hand them over. The picker says so before you choose.
 - The target profile must already trust the folder of the root session and of every sub-agent (its own
-  `.claude.json`). A subfolder of a trusted folder counts as trusted, except a folder whose own settings pre-approve
-  MCP servers: Claude Code asks for trust there again. Run `<target>-claude` in that folder once and accept the trust
-  dialog; `/switch-profile` lists the folders it refused for and never edits another profile's `.claude.json`.
+  `.claude.json`). A subfolder of a trusted folder counts as trusted. A folder whose own settings pre-approve project
+  MCP servers (`.mcp.json`, or `enableAllProjectMcpServers` / `enabledMcpjsonServers` in
+  `.claude/settings.local.json`) needs an entry of its own: when a parent folder is trusted in the target profile,
+  `claude-profile switch` writes that entry for the root session's folder into the profile's `.claude.json` (first
+  copying the file to `.claude.json.claude-profiles.bak`, if there is no copy yet), so the project's MCP servers start
+  without a separate trust prompt. The session log records `auto-trusted <folder>`, and the entry stays even if the
+  switch stops after writing it. Trust of the home folder itself is never inherited this way. Without a trusted parent,
+  run `<target>-claude` in that folder once and accept the trust dialog; `/switch-profile` lists the folders it
+  refused for.
 - Run it in the root session: in a Herdr sub-agent it refuses, because the root switches the whole tree.
 - It needs a terminal session (`-p`, the SDK, the desktop app and VS Code do not list it), and refuses while a
   permission prompt or another dialog waits for an answer.
@@ -202,7 +208,7 @@ as `/switch-profile`, and continues the turn that was running.
   the others (the current profile is always first); with more it asks for names as arguments.
 - `/bind-profiles work personal` binds in that order; `status` shows the binding and `off` removes it
   (`claude-profile bind`, `unbind`, `bindings`). Binding needs at least two known profiles and warns when the
-  folder is not trusted in some profile or the session has no supported transport.
+  folder is not trusted in some profile (and has no trusted parent folder to inherit from) or the session has no supported transport.
 - Every session, root or Herdr sub-agent, reports its profile's usage windows (`limits report`) to
   `<state>/usage/<profile>.json`. The limit belongs to the account, so a sub-agent's report is the signal for the
   root. The root polls `rotation next` every `poll_seconds` and, when its own report shows the profile blocked, right away. `KIND` is `five_hour` or `seven_day`. Only the root switches;

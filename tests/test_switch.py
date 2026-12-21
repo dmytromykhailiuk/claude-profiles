@@ -249,7 +249,6 @@ class SwitchCase(ProfileCase):
         return out
 
 
-class PrecheckTests(SwitchCase):
     def refused(self, target, pid, fragment, env=None, code=3):
         before = self.tree()
         data = self.switch_cli(target, pid, code=code, env=env)
@@ -260,6 +259,7 @@ class PrecheckTests(SwitchCase):
         self.assertEqual(self.events("sigterm"), [])
         return data
 
+class PrecheckTests(SwitchCase):
     def test_same_profile(self):
         root = self.start_root()
         data = self.refused("work", root.pid, "already on profile work")
@@ -485,6 +485,86 @@ class SwitchCommandTests(SwitchCase):
         self.assertIn("lock released", switch.log_path(SID).read_text())
 
 
+class InheritedTrustTests(SwitchCase):
+    def setUp(self):
+        super().setUp()
+        self.parent = Path(os.path.realpath(self.tmp / "mono"))
+        self.child = self.parent / "pkg"
+        settings = self.child / ".claude" / "settings.local.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"enableAllProjectMcpServers": True, "enabledMcpjsonServers": ["context7"]}))
+        self.settings = settings
+
+    def run_switch(self, source, target, claude_json):
+        self.trust(claude_json, self.parent)
+        claude_json.chmod(0o600)
+        before = json.loads(claude_json.read_text())
+        raw = claude_json.read_bytes()
+        settings = self.settings.read_bytes()
+        root = self.start_root(cwd=self.child)
+        data = self.switch_cli(target, root.pid, env=self.session_env(profile=source))
+        worker = switch.lock_holder(SID)
+        if worker:
+            self.workers.append(worker)
+        self.assertIs(data["ok"], True, data)
+        wait_for(lambda: root.poll() is not None, timeout=15, what="root SIGTERM")
+        wait_for(lambda: not switch.lock_path(SID).exists(), what="lock release")
+        before["projects"][str(self.child)] = {"hasTrustDialogAccepted": True}
+        self.assertEqual(json.loads(claude_json.read_text()), before)
+        self.assertEqual(claude_json.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(Path(f"{claude_json}.claude-profiles.bak").read_bytes(), raw)
+        self.assertEqual(self.settings.read_bytes(), settings)
+        self.assertIn(f"auto-trusted {self.child} (parent {self.parent} is trusted)",
+                      switch.log_path(SID).read_text())
+
+    def test_work_to_personal(self):
+        self.run_switch("work", "personal", self.home / ".claude.json")
+
+    def test_personal_to_work(self):
+        self.run_switch("personal", "work", self.work / ".claude.json")
+
+    def test_refusals_for_another_reason_write_nothing(self):
+        self.trust(self.home / ".claude.json", self.parent)
+        root = self.start_root(cwd=self.child)
+        self.refused("personal", root.pid, "not logged in",
+                     env=self.session_env(FAKE_AUTH=json.dumps({"": {"loggedIn": False}})))
+        os.environ.pop("FAKE_AUTH")
+        self.plan(check={"code": 3, "data": {"untrusted": ["/x/agent"]}})
+        self.refused("personal", root.pid, "sub-agent folders are not trusted", env=self.session_env(herdr=True))
+        path = switch.lock_path(SID)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"pid": os.getpid()}))
+        self.refused("personal", root.pid, "already running")
+
+    def test_no_trusted_parent_or_only_home(self):
+        child = Path(os.path.realpath(self.home)) / "proj"
+        child.mkdir()
+        (child / ".mcp.json").write_text("{}")
+        root = self.start_root(cwd=child)
+        message = (f"{child} is not trusted in profile personal; run personal-claude there once and accept "
+                   f"the trust dialog")
+        self.assertEqual(self.refused("personal", root.pid, message)["error"], message)
+        self.trust(self.home / ".claude.json", os.path.realpath(self.home))
+        self.assertEqual(self.refused("personal", root.pid, message)["error"], message)
+
+    def test_failed_write_releases_the_lock_and_starts_no_worker(self):
+        claude_json = self.work / ".claude.json"
+        self.trust(claude_json, self.parent)
+        raw = claude_json.read_bytes()
+        root = self.start_root(cwd=self.child)
+        self.use_env(self.session_env(profile="personal"))
+        with mock.patch.object(switch, "atomic_write", side_effect=OSError("read-only")), \
+                mock.patch.object(switch.subprocess, "Popen", wraps=subprocess.Popen) as popen:
+            out, _ = self.run_cli("switch", "work", "--session", SID, "--pid", str(root.pid), "--json", code=3)
+        self.assertEqual(json.loads(out)["error"],
+                         f"cannot record trust for {self.child} in {claude_json}; run work-claude there once and "
+                         f"accept the trust dialog")
+        self.assertFalse([c for c in popen.call_args_list if "switch-worker" in c.args[0]])
+        self.assertFalse(switch.lock_path(SID).exists())
+        self.assertEqual(claude_json.read_bytes(), raw)
+        self.assertEqual(self.events("sigterm"), [])
+
+
 class WorkerTests(SwitchCase):
     def job(self, root, env, cont=False):
         self.use_env(env)
@@ -613,9 +693,9 @@ class WorkerTests(SwitchCase):
                 req = self.events("sigterm")[0]["request"]
                 self.assertIs(req["continue"], True)
                 self.assertEqual(req["prompt"], "Session relaunched on the personal profile. For each live "
-                                                "sub-agent listed in the session context run herdr-agent wait <id> "
+                                                "sub-agent listed in the session context run herdr-agent wait <id> --close "
                                                 "in the background; for one whose status is api_error run "
-                                                "herdr-agent send <id> --prompt continue --wait in the background "
+                                                "herdr-agent send <id> --prompt continue --wait --close in the background "
                                                 "instead. Then continue.")
 
     def test_continue_without_subagents_uses_prompt_a(self):
@@ -968,6 +1048,67 @@ class TrustTests(ProfileCase):
         self.assertFalse(switch.is_trusted(self.child, self.json))
         self.write({str(self.child): {"hasTrustDialogAccepted": True}})
         self.assertTrue(switch.is_trusted(self.child, self.json))
+
+    def test_trusted_parent_is_the_nearest_strict_ancestor(self):
+        (self.child / ".mcp.json").write_text("{}")
+        yes = {"hasTrustDialogAccepted": True}
+        self.write({str(self.root): yes, str(self.root / "repo"): yes, str(self.child): yes})
+        self.assertEqual(switch.trusted_parent(self.child, self.json), self.root / "repo")
+        self.write({str(self.root): yes, str(self.root / "repo"): {"hasTrustDialogAccepted": False}})
+        self.assertEqual(switch.trusted_parent(self.child, self.json), self.root)
+        self.write({str(self.child): yes})
+        self.assertIsNone(switch.trusted_parent(self.child, self.json))
+        self.write({os.path.realpath(self.home): yes})
+        self.assertIsNone(switch.trusted_parent(Path(os.path.realpath(self.home)) / "x", self.json))
+        for body in ("{", json.dumps({"projects": []})):
+            self.json.write_text(body)
+            self.assertIsNone(switch.trusted_parent(self.child, self.json))
+        self.assertIsNone(switch.trusted_parent(self.child, self.tmp / "missing.json"))
+
+    def test_grant_trust_in_a_folder_with_mcp_json(self):
+        (self.child / ".mcp.json").write_text("{}")
+        self.json.write_text(json.dumps({"other": 1, "projects": {str(self.child): {"allowedTools": ["x"]}}}))
+        link = self.tmp / "link.json"
+        link.symlink_to(self.json)
+        self.assertTrue(switch.grant_trust(link, self.child))
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(json.loads(self.json.read_text()),
+                         {"other": 1, "projects": {str(self.child): {"allowedTools": ["x"],
+                                                                     "hasTrustDialogAccepted": True}}})
+        before = self.json.stat().st_mtime_ns
+        self.assertTrue(switch.grant_trust(self.json, self.child))
+        self.assertEqual(self.json.stat().st_mtime_ns, before)
+
+    def test_grant_trust_keeps_a_concurrent_change(self):
+        real_write = switch.atomic_write
+        for changes, granted in ((1, True), (2, False)):
+            with self.subTest(changes=changes):
+                self.write({})
+                calls = []
+
+                def racing(*args):
+                    calls.append(1)
+                    if len(calls) <= changes:
+                        data = json.loads(self.json.read_text())
+                        data[f"theirs{len(calls)}"] = "x" * len(calls)
+                        self.json.write_text(json.dumps(data))
+                    return real_write(*args)
+
+                with mock.patch.object(switch, "atomic_write", racing):
+                    self.assertIs(switch.grant_trust(self.json, self.child), granted)
+                data = json.loads(self.json.read_text())
+                self.assertEqual(data["theirs1"], "x")
+                self.assertEqual(str(self.child) in data["projects"], granted)
+                self.assertEqual(list(self.tmp.glob(".claude.json.*")), [])
+
+    def test_grant_trust_does_not_create_or_repair_a_file(self):
+        missing = self.tmp / "missing.json"
+        self.assertFalse(switch.grant_trust(missing, self.child))
+        self.assertFalse(missing.exists())
+        for body in ("{", "[]", json.dumps({"projects": []})):
+            self.json.write_text(body)
+            self.assertFalse(switch.grant_trust(self.json, self.child))
+            self.assertEqual(self.json.read_text(), body)
 
     def test_trust_file_per_profile(self):
         self.run_cli("init", "--default", "personal")

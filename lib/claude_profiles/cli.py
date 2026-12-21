@@ -400,7 +400,8 @@ def cmd_bind(a) -> int:
         warnings.append(f"the session cannot be switched: start it with {current or cfg.default}-claude "
                         f"(or inside a Herdr pane) for the rotation to work")
     for name in names:
-        if not switch.is_trusted(cwd, switch.trust_file(cfg, name)):
+        claude_json = switch.trust_file(cfg, name)
+        if not switch.is_trusted(cwd, claude_json) and switch.trusted_parent(cwd, claude_json) is None:
             warnings.append(f"{cwd} is not trusted in profile {name}; run {name}-claude there once and accept "
                             f"the trust dialog")
     binding = rotation.new_binding(sid, names)

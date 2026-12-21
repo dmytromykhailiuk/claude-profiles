@@ -27,7 +27,7 @@ OK_FIELDS = {"ok"}
 
 PROMPT_RESUME = (
     "Usage limits have reset on the {profile} profile. Continue from where you stopped; for a Herdr sub-agent "
-    "that ended on an API error, run herdr-agent send <id> --prompt continue --wait in the background instead of wait."
+    "that ended on an API error, run herdr-agent send <id> --prompt continue --wait --close in the background instead of wait."
 )
 
 REPLIES = {

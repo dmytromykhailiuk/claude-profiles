@@ -5,7 +5,7 @@ const SID = 'S1'
 const RESET = '2026-12-19T15:00:00+00:00'
 const RESUME = '2026-12-19T15:01:00+00:00'
 const PROMPT_RESUME =
-  'Usage limits have reset on the work profile. Continue from where you stopped; for a Herdr sub-agent that ended on an API error, run herdr-agent send <id> --prompt continue --wait in the background instead of wait.'
+  'Usage limits have reset on the work profile. Continue from where you stopped; for a Herdr sub-agent that ended on an API error, run herdr-agent send <id> --prompt continue --wait --close in the background instead of wait.'
 
 type Reply = { exitCode?: number; json: unknown }
 type Answer = unknown | ((argv: string[]) => Reply | unknown)

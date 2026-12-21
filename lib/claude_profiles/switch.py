@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -16,7 +17,7 @@ from pathlib import Path
 from . import auth, rotation, sessions
 from .config import PACKAGE_ROOT, Config, command_path, home, load, real
 from .supervisor import DISABLE_DIALOG_ENV, SUPERVISOR_PID_ENV, relaunch_args, request_path, switch_dir
-from .util import CliError, same_link, write_json
+from .util import CliError, atomic_write, same_link, write_json
 
 JOB_ENV = "CLAUDE_PROFILES_SWITCH_JOB"
 TERM_WAIT_ENV = "CLAUDE_PROFILES_SWITCH_TERM_WAIT"
@@ -38,8 +39,8 @@ HERDR_AGENT_CACHE = ("plugins", "cache", "herdr-agents", "herdr-agents")
 HERDR_AGENT_BIN = ("skills", "herdr-agent", "bin", "herdr-agent")
 PROMPT_CONTINUE = "Continue from where you stopped. The session was switched to the {target} profile."
 PROMPT_SUBAGENTS = ("Session relaunched on the {target} profile. For each live sub-agent listed in the session context "
-                    "run herdr-agent wait <id> in the background; for one whose status is api_error run herdr-agent "
-                    "send <id> --prompt continue --wait in the background instead. Then continue.")
+                    "run herdr-agent wait <id> --close in the background; for one whose status is api_error run herdr-agent "
+                    "send <id> --prompt continue --wait --close in the background instead. Then continue.")
 PROMPT_FALLBACK = "These sub-agents could not be switched and still run on the previous profile: {ids}."
 PROMPT_DEAD = ("These sub-agents could not be relaunched; resume them by hand with claude --resume <session id>: "
                "{ids}.")
@@ -204,26 +205,69 @@ def _preapproves_mcp(path: Path) -> bool:
     return data.get("enableAllProjectMcpServers") is True or bool(data.get("enabledMcpjsonServers"))
 
 
-def is_trusted(cwd, claude_json) -> bool:
+def _projects(claude_json) -> dict | None:
     try:
         data = json.loads(Path(claude_json).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return None
     projects = data.get("projects") if isinstance(data, dict) else None
-    if not isinstance(projects, dict):
-        return False
+    return projects if isinstance(projects, dict) else None
 
-    def accepted(p: Path) -> bool:
-        for key in {str(p), real(p)}:
-            entry = projects.get(key)
-            if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True:
-                return True
-        return False
 
+def _accepted(projects: dict, path: Path) -> bool:
+    for key in {str(path), real(path)}:
+        entry = projects.get(key)
+        if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True:
+            return True
+    return False
+
+
+def is_trusted(cwd, claude_json) -> bool:
+    projects = _projects(claude_json)
+    if projects is None:
+        return False
     path = Path(os.path.abspath(str(cwd)))
     if _preapproves_mcp(path):
-        return accepted(path)
-    return any(accepted(p) for p in (path, *path.parents))
+        return _accepted(projects, path)
+    return any(_accepted(projects, p) for p in (path, *path.parents))
+
+
+def trusted_parent(cwd, claude_json) -> Path | None:
+    projects = _projects(claude_json)
+    if projects is None:
+        return None
+    user_home = real(home())
+    return next((p for p in Path(real(cwd)).parents if real(p) != user_home and _accepted(projects, p)), None)
+
+
+def grant_trust(claude_json, cwd, attempts: int = 2) -> bool:
+    path = Path(real(claude_json))
+    key = str(real(cwd))
+    for _ in range(attempts):
+        try:
+            before = os.stat(path)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            projects = data.setdefault("projects", {}) if isinstance(data, dict) else None
+            entry = projects.setdefault(key, {}) if isinstance(projects, dict) else None
+            if not isinstance(entry, dict):
+                return False
+            if entry.get("hasTrustDialogAccepted") is True:
+                return is_trusted(cwd, path)
+            entry["hasTrustDialogAccepted"] = True
+            backup = Path(f"{path}.claude-profiles.bak")
+            if not backup.exists():
+                shutil.copy2(path, backup)
+
+            def unchanged() -> bool:
+                now = os.stat(path)
+                return (now.st_mtime_ns, now.st_size) == (before.st_mtime_ns, before.st_size)
+
+            if atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False), stat.S_IMODE(before.st_mode),
+                            unchanged):
+                return is_trusted(cwd, path)
+        except (OSError, ValueError):
+            return False
+    return False
 
 
 def _version_key(name: str):
@@ -533,9 +577,13 @@ def precheck(target: str, session_id: str, pid_raw: str, cont: bool, env=None, a
         job["argv"] = argv
     cwd = proc_cwd(pid) or os.getcwd()
     job["cwd"] = cwd
-    if not is_trusted(cwd, trust_file(cfg, target)):
-        _refuse(job, f"{cwd} is not trusted in profile {target}; run {target}-claude there once and accept "
-                     f"the trust dialog")
+    claude_json = trust_file(cfg, target)
+    if not is_trusted(cwd, claude_json):
+        parent = trusted_parent(cwd, claude_json)
+        if parent is None:
+            _refuse(job, f"{cwd} is not trusted in profile {target}; run {target}-claude there once and accept "
+                         f"the trust dialog")
+        job["trust_grant"] = {"file": str(claude_json), "parent": str(parent)}
     holder = lock_busy(session_id)
     if holder:
         _refuse(job, f"a switch of session {session_id} is already running (pid {holder})")
@@ -578,6 +626,13 @@ def start_worker(job: dict, env=None) -> int:
     try:
         log(sid, f"switch requested: {job['from']} -> {job['target']} (pid {job['pid']}, {job['transport']}, "
                  f"{job['subagents']} sub-agents)")
+        grant = job.get("trust_grant")
+        if grant:
+            if not grant_trust(grant["file"], job["cwd"]):
+                release_lock(sid, os.getpid())
+                _refuse(job, f"cannot record trust for {job['cwd']} in {grant['file']}; run {job['target']}-claude "
+                             f"there once and accept the trust dialog")
+            log(sid, f"auto-trusted {job['cwd']} (parent {grant['parent']} is trusted)")
         with open(log_path(sid), "a", encoding="utf-8") as err:
             proc = subprocess.Popen(
                 [sys.executable, str(PACKAGE_ROOT / "bin" / "claude-profile"), "switch-worker", sid],

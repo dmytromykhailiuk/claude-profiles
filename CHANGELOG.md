@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.2 — 2026-12-21
+
+- `claude-profile switch` no longer refuses a folder with pre-approved project MCP servers when a parent folder (other
+  than the home folder) is trusted in the target profile: it writes the folder's trust entry into that profile's
+  `.claude.json`, keeping a `.claude.json.claude-profiles.bak` copy, and logs `auto-trusted`. `bind` no longer warns
+  about such a folder.
+- The sub-agent hints shown after a relaunch (profile switch, limit reset) add `--close` to `herdr-agent wait` and
+  `herdr-agent send ... --wait`, so a finished agent's tab is closed.
+
 ## 0.3.1 — 2026-12-20
 
 - `claude-profile switch` checks the target profile's login (`claude auth status --json`, 15 s timeout) before it stops

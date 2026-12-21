@@ -247,6 +247,21 @@ class CliTests(RotationCliCase):
         self.assertEqual(data["warnings"], [f"{cwd} is not trusted in profile personal; run personal-claude there "
                                             f"once and accept the trust dialog"])
 
+    def test_bind_does_not_warn_about_an_inheritable_folder(self):
+        parent = Path(os.path.realpath(self.tmp / "mono"))
+        cwd = parent / "pkg"
+        cwd.mkdir(parents=True)
+        (cwd / ".mcp.json").write_text("{}")
+        files = [self.home / ".claude.json", self.work / ".claude.json"]
+        for claude_json in files:
+            data = json.loads(claude_json.read_text()) if claude_json.exists() else {}
+            data.setdefault("projects", {})[str(parent)] = {"hasTrustDialogAccepted": True}
+            claude_json.write_text(json.dumps(data))
+        before = [f.read_bytes() for f in files]
+        os.environ[supervisor.SUPERVISOR_PID_ENV] = str(os.getpid())
+        self.assertEqual(self.bind("personal", "--cwd", str(cwd))["warnings"], [])
+        self.assertEqual([f.read_bytes() for f in files], before)
+
     def test_unbind_and_bindings(self):
         data = self.cli("bindings", "--session", SID)
         self.assertEqual(data, {"ok": True, "bound": False, "profiles": [], "resume_at": None, "wait_target": None,
@@ -438,6 +453,21 @@ class SwitchRecordsBindingTests(RotationCliCase):
             data = self.switch(1)
         self.assertIn("boom", data["error"])
         self.assertEqual(rotation.binding_path(SID).read_text(), self.before)
+
+    def test_failed_trust_write_reverts_the_binding(self):
+        parent = Path(os.path.realpath(self.tmp / "mono"))
+        cwd = parent / "pkg"
+        cwd.mkdir(parents=True)
+        (cwd / ".mcp.json").write_text("{}")
+        claude_json = self.home / ".claude.json"
+        data = json.loads(claude_json.read_text())
+        data["projects"][str(parent)] = {"hasTrustDialogAccepted": True}
+        claude_json.write_text(json.dumps(data))
+        with mock.patch.object(switch, "proc_cwd", return_value=str(cwd)), \
+                mock.patch.object(switch, "grant_trust", return_value=False):
+            self.assertIn("cannot record trust", self.switch(3)["error"])
+        self.assertEqual(rotation.binding_path(SID).read_text(), self.before)
+        self.assertFalse(switch.lock_path(SID).exists())
 
     def _noted(self):
         return rotation.note_switch(SID, "personal")
