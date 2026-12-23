@@ -43,6 +43,7 @@ Environment variables read at run time:
 | `CLAUDE_PROFILES_SWITCH_FALLBACK_S` | Seconds after a switch within which a failed `claude` start falls back to the previous profile (default 30). |
 | `CLAUDE_PROFILES_SWITCH_WORKING_ROTATION_S` | How long a rotation switch waits for a running turn (default 30). |
 | `CLAUDE_PROFILES_SWITCH_WORKING_MANUAL_S` | How long a manual `/switch-profile` waits for a running turn (default 300). |
+| `CLAUDE_PROFILES_SWITCH_HERDR_BUSY_S` | How long the switch worker waits while `herdr-agent` is busy with another switch or a Herdr restore (default 300). |
 | `CLAUDE_PROFILES_SWITCH_HERDR_TIMEOUT` | Seconds the `herdr-agent switch-profile` step may take (default 7200). On expiry it gets SIGTERM, then SIGKILL after `CLAUDE_PROFILES_SWITCH_HERDR_GRACE` seconds (default 60). |
 
 ## Quick start
@@ -72,9 +73,9 @@ dir the default profile also runs with `CLAUDE_CONFIG_DIR` set.
 | `current [--json]` | Profile of the current process, from `CLAUDE_CONFIG_DIR`. |
 | `shared list\|add ITEM\|remove ITEM` | Show or change what is shared. |
 | `record SESSION_ID` / `of SESSION_ID` / `cmd SESSION_ID` | Session log: record, look up, print the resume command. |
-| `setup [--statusline full\|tag\|none] [--plugin] [--force] [--dry-run] [--uninstall]` | Install the SessionStart hook, the status line and (`--plugin`) the `/switch-profile` plugin. |
+| `setup [--statusline full\|tag\|wrap\|none] [--plugin] [--force] [--dry-run] [--uninstall]` | Install the SessionStart hook, the status line (`wrap` keeps your own, `none` undoes it) and (`--plugin`) the `/switch-profile` plugin. |
 | `run NAME -- ARGS` | Run `claude` for a profile under the switch supervisor; the `<name>-claude` commands call this. |
-| `switch TARGET --session SID --pid PID [--continue] [--rotation] [--json]` | Move a running session to another profile (what `/switch-profile` calls). `--rotation` marks a switch made by profile rotation: it waits at most 30 s, not 300 s, for running turns. |
+| `switch TARGET --session SID --pid PID [--continue] [--rotation] [--check\|--checked] [--json]` | Move a running session to another profile (what `/switch-profile` calls). `--rotation` marks a switch made by profile rotation: it waits at most 30 s, not 300 s, for running turns. `--check` only validates: it switches and writes nothing. `--checked` says the caller has just run `--check`, so a busy `herdr-agent` is left to the worker to wait for instead of being refused. A refusal in the `--json` output has `retryable`: `true` when it is only busy. |
 | `bind --session SID --pid PID NAME... [--cwd DIR] [--json]` | Bind a profile set to a session for rotation (what `/bind-profiles` calls). |
 | `unbind --session SID [--json]` | Remove the session's binding. |
 | `bindings [--session SID] [--json]` | Show one session's binding, or all bindings. |
@@ -84,7 +85,7 @@ dir the default profile also runs with `CLAUDE_CONFIG_DIR` set.
 | `rotation wait --session SID --target NAME --resume-at ISO [--json]` | Record that the session waits for a limit reset. |
 | `rotation resumed --session SID [--json]` | Clear the recorded wait. |
 | `migrate-legacy [--dry-run] [--json]` | Import the registry and session map of the old single-file `claude-profile`. |
-| `statusline full\|tag` | Status line command for Claude Code. |
+| `statusline full\|tag\|input` | Status line command for Claude Code; `input` is a filter that puts fresh limits into the status line JSON on stdin. |
 | `uninstall` | Remove the hook, status line and commands; keep profiles and logins. |
 
 Colors: green, magenta, orange, blue, cyan, yellow, red. Names are lowercase letters, digits and `-`, starting with a letter.
@@ -139,15 +140,20 @@ are kept; `setup --uninstall` removes only this one. Start new sessions after th
 In a session, type `/switch-profile` and pick a profile (up to three others are offered, plus Cancel; Esc cancels).
 The command runs without a model turn and works while a turn is running: it then asks
 `A turn is running. Abort it and switch?` and, on yes, the turn continues on the new account after the restart.
+The switch is checked (`claude-profile switch --check`) before that question, so a refused switch leaves the turn
+running.
 
 How it works:
 
 - `<name>-claude` runs `claude-profile run <name> -- <args>`, a small supervisor that keeps `claude` as its child.
   Ctrl+C, Ctrl+Z and window resizes reach `claude` as before; the exit code is `claude`'s.
 - `/switch-profile` calls `claude-profile switch`, which checks everything first and refuses without changing
-  anything when something is off. A detached worker then switches the Herdr sub-agents (deepest first, through
+  anything when something is off. While a turn is running it is first called with `--check`, and only after that
+  passes is the turn aborted and `switch --checked` run. A detached worker then switches the Herdr sub-agents (deepest first, through
   `herdr-agent switch-profile`), records the session under the new profile and stops the root `claude` with SIGTERM.
   The supervisor starts it again as `claude --resume <session-id>` under the new profile.
+- Only one switch of a `herdr-agent` setup runs at a time. When another one (or a Herdr restore) holds it after the
+  check, the worker retries every 2 s for up to `CLAUDE_PROFILES_SWITCH_HERDR_BUSY_S` (300 s) before giving up.
 - With sub-agents the command says `Switching <N> sub-agents first; this can take a few minutes. Do not type in this
   session.` The worker log is `<state>/switch/<session-id>.log`.
 - Before anything is stopped, `claude-profile switch` runs `claude auth status --json` for the target profile and
@@ -211,8 +217,10 @@ as `/switch-profile`, and continues the turn that was running.
   folder is not trusted in some profile (and has no trusted parent folder to inherit from) or the session has no supported transport.
 - Every session, root or Herdr sub-agent, reports its profile's usage windows (`limits report`) to
   `<state>/usage/<profile>.json`. The limit belongs to the account, so a sub-agent's report is the signal for the
-  root. The root polls `rotation next` every `poll_seconds` and, when its own report shows the profile blocked, right away. `KIND` is `five_hour` or `seven_day`. Only the root switches;
-  sub-agents just report.
+  root. The root polls `rotation next` every `poll_seconds` and, when its own report shows the profile blocked, right
+  away. So it switches on limits spent by its sub-agents, even while it is idle itself. `KIND` is `five_hour` or
+  `seven_day`. Only the root switches; sub-agents just report.
+- While a permission prompt or another dialog waits for an answer in the root, the switch waits until it is answered.
 - A profile is blocked when the 5-hour or 7-day window reaches `threshold_pct` and has not reset yet, or when the API
   returns a rate-limit error. Without a confirmed window an error blocks the profile for `error_cooldown_seconds`.
   A window whose reset time has passed counts as fresh; a profile with no data is available.
@@ -221,8 +229,13 @@ as `/switch-profile`, and continues the turn that was running.
 - When every bound profile is blocked, the session waits for the profile whose limit resets first
   (`rotation wait`), switches to it if needed once the reset plus `resume_margin_seconds` has passed, and then sends a
   prompt to continue (`rotation resumed`).
-- A refused switch (trust, lock, `herdr-agent --check`) makes the next candidate be tried (except when a switch is already running); a failure is shown as a
-  toast and logged. `bindings` warns when a switch did not happen. Bindings live in `<state>/rotation/<session-id>.json`.
+- A busy refusal (a switch of this session is already running, or `herdr-agent` is busy) is retried on the next poll.
+  Other refusals (untrusted folder, login) make the next candidate be tried, and when all are refused the root tries
+  again after 60 s, so granting trust or logging in is enough for the switch to happen. A running turn is aborted only
+  after the check passes.
+- A refusal is shown as a toast and logged, again only when its reason changes. `/bind-profiles status` shows the last
+  refusal for each profile. `bindings` warns when a switch did not happen. Bindings live in
+  `<state>/rotation/<session-id>.json`.
 
 Limitations and risks:
 
@@ -260,14 +273,31 @@ entry is saved and `setup --uninstall` restores it).
 
 ## Status line
 
-`claude-profile setup --statusline full|tag` writes a `statusLine` entry into `<base_dir>/settings.json`, which every
+`claude-profile setup --statusline full|tag|wrap` writes a `statusLine` entry into `<base_dir>/settings.json`, which every
 profile shares.
 
 - `full` runs the Node dashboard: profile tag, model, effort, 5h and 7d rate limits, cost, a context bar and clickable
   context breakdown pages. If Node is missing it prints only the tag.
 - `tag` prints just the colored `[profile]` tag and needs no Node.
+- `wrap` keeps your own status line and feeds it fresh limits (below).
 
-If you already have a status line, `setup` refuses to replace it; `--force` saves yours and `setup --uninstall` puts it back.
+If you already have a status line, `setup --statusline full|tag` refuses to replace it; `--force` saves yours and
+`setup --uninstall` puts it back. A hand-edited `full` or `tag` line that also contains `|`, `;`, `&` or a newline
+counts as your own.
+
+### Fresh limits
+
+Claude Code passes a session the limits from its own last response, so an idle session shows old figures while its
+sub-agents spend the account. `full` and `statusline input` replace them with the newer figures from
+`<state>/usage/<profile>.json` when there are any. Only sessions with the plugin (`setup --plugin`) report there, so
+usage from claude.ai or another machine shows up after the next response of any session.
+
+`full` is refreshed every 15 s. An entry installed earlier keeps its 60 s until you run `setup --statusline full` again.
+
+For your own status line, run `claude-profile setup --statusline wrap` (`--dry-run` shows the change). It turns
+`<command>` into `claude-profile statusline input | <command>`, with a compound command grouped in `{ }`, and sets
+`refreshInterval` to at most 15. `setup --statusline none` or `setup --uninstall` restores the original. `wrap` is
+refused when there is no status line or it is already `full` or `tag`.
 
 To embed the tag in your own status line, call it from your script:
 

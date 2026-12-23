@@ -16,7 +16,7 @@ HOOKS = ROOT / "plugin" / "hooks"
 
 LIST_FIELDS = {"name", "default"}
 CURRENT_FIELDS = {"name"}
-SWITCH_FIELDS = {"ok", "target", "from", "transport", "subagents", "warnings", "error"}
+SWITCH_FIELDS = {"ok", "target", "from", "transport", "subagents", "warnings", "error", "retryable"}
 
 BIND_FIELDS = {"ok", "session_id", "profiles", "warnings"}
 UNBIND_FIELDS = {"ok", "session_id"}
@@ -40,6 +40,8 @@ REPLIES = {
 }
 
 ARGV = {
+    "switchArgv": "'switch',target,'--session',sid,'--pid',pid,...(cont?['--continue']:[]),"
+                  "...(auto?['--rotation']:[]),...(mode?[mode]:[]),'--json'",
     "bindArgv": "'bind','--session',sid,'--pid',pid,...names,'--json'",
     "unbindArgv": "'unbind','--session',sid,'--json'",
     "bindingsArgv": "'bindings','--session',sid,'--json'",
@@ -91,7 +93,7 @@ class ModContractTests(ProfileCase):
 
     def test_switch_refusal_shape(self):
         data = self.switch("work", code=3)
-        self.assertLessEqual(SWITCH_FIELDS - {"transport", "warnings"}, set(data))
+        self.assertLessEqual(SWITCH_FIELDS - {"transport", "warnings", "retryable"}, set(data))
         self.assertIs(data["ok"], False)
         self.assertEqual(data["target"], "work")
         self.assertEqual(data["from"], "work")
@@ -108,6 +110,12 @@ class ModContractTests(ProfileCase):
         data = self.switch("nope", "--rotation", "--continue", code=3)
         self.assertIs(data["ok"], False)
         self.assertTrue(data["error"])
+
+    def test_switch_check_refusal_carries_retryable(self):
+        data = self.switch("nope", "--check", code=3)
+        self.assertIs(data["ok"], False)
+        self.assertTrue(data["error"])
+        self.assertIsInstance(data["retryable"], bool)
 
     def test_switch_refusal_carries_auth_env_warnings(self):
         with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-test"}):
@@ -126,11 +134,7 @@ class ModContractTests(ProfileCase):
 
     def test_mod_reads_only_declared_fields(self):
         src = mod_source()
-        argv = re.search(r"const argv = \[(.*?)\]\n", src).group(1)
-        self.assertEqual(
-            argv.replace(" ", ""),
-            "'switch',target,'--session',sid,'--pid',pid,...(cont?['--continue']:[]),...(auto?['--rotation']:[]),"
-            "'--json'")
+        self.assertRegex(src, r"\bmode: '--check' \| '--checked' \| undefined\)")
         used = {
             "result": (set(re.findall(r"\bresult\.(\w+)", src)), SWITCH_FIELDS),
             "current": (set(re.findall(r"\bcurrent\.(\w+)", src)), CURRENT_FIELDS),
@@ -186,7 +190,7 @@ class ModRotationContractTests(unittest.TestCase):
         self.assertEqual(match.group(1), PROMPT_RESUME)
 
     def test_rotation_switches_through_run_switch_with_auto(self):
-        self.assertEqual(len(re.findall(r"const argv = \['switch'", self.src)), 1)
+        self.assertEqual(len(re.findall(r"\['switch',", self.src)), 1)
         self.assertRegex(self.src, r"runSwitch\(\$, candidate, \{ auto: true \}\)")
         self.assertRegex(self.src, r"runSwitch\(\$, target, \{ auto: false \}\)")
         self.assertRegex(self.src, r"let cont = auto\b")

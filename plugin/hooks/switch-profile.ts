@@ -1,6 +1,6 @@
 import type { EngineInterface, ProcessRunResult, Register } from 'claude-code'
 import { ask, failure, herdr, makeCli, message, parse, type Cli } from './cli'
-import { registerRotation, startRotation } from './rotation'
+import { armRotation, registerRotation, startRotation } from './rotation'
 
 type Profile = { name: string; default: boolean }
 type Current = { name: string }
@@ -12,9 +12,12 @@ type SwitchResult = {
   subagents: number
   warnings?: string[]
   error?: string
+  retryable?: boolean
 }
 
-export type SwitchOutcome = { ok: boolean; text: string; error?: string }
+export type SwitchOutcome = { ok: boolean; text: string; error?: string; retryable?: boolean }
+
+const switchArgv = (target: string, sid: string, pid: string, cont: boolean, auto: boolean, mode: '--check' | '--checked' | undefined) => ['switch', target, '--session', sid, '--pid', pid, ...(cont ? ['--continue'] : []), ...(auto ? ['--rotation'] : []), ...(mode ? [mode] : []), '--json']
 
 const turn = { plugin: 'switch-profile', key: 'turn' } as const
 const CANCEL = 'Cancel'
@@ -52,57 +55,79 @@ export async function turnRunning($: EngineInterface): Promise<string> {
   return (await $.state.get(turn)).value || ''
 }
 
+async function callSwitch(cli: Cli, argv: string[]): Promise<SwitchResult | string> {
+  let r: ProcessRunResult
+  try {
+    r = await cli(argv, 120_000)
+  } catch (err) {
+    return `claude-profile switch failed: ${message(err)}`
+  }
+  const result = parse<SwitchResult>(r)
+  if (!result || typeof result.ok !== 'boolean') return failure('switch', r)
+  return result.ok || result.error ? result : { ...result, error: `exit ${r.exitCode}` }
+}
+
 export async function runSwitch($: EngineInterface, target: string, { auto }: { auto: boolean }): Promise<SwitchOutcome> {
-  const refuse = (text: string): SwitchOutcome => ({ ok: false, text, error: text })
-  const info = await $.session.info()
-  if (info.state?.status === 'waiting') return refuse('Answer the pending dialog first.')
+  const refuse = (text: string, retryable = false): SwitchOutcome => ({ ok: false, text, error: text, retryable })
+  const dialogOpen = async () => (await $.session.info()).state?.status === 'waiting'
+  if (await dialogOpen()) return refuse('Answer the pending dialog first.', true)
   const session = await openSession($)
   if (typeof session === 'string') return refuse(session)
   const { cli, sid, pid } = session
 
   let cont = auto
-  const running = await turnRunning($)
-  if (running) {
+  let aborted = ''
+  let checked: SwitchResult | undefined
+  const warned = (result: SwitchResult, text: string) => {
+    const warnings = Array.isArray(result.warnings) ? result.warnings.filter(w => typeof w === 'string' && w) : []
+    return warnings.length > 0 ? `${text} Warning: ${warnings.join(' ')}` : text
+  }
+  const refusedBy = (result: SwitchResult): SwitchOutcome => ({
+    ok: false,
+    text: warned(result, `${aborted}Cannot switch to ${target}: ${result.error}`),
+    error: result.error,
+    retryable: result.retryable === true,
+  })
+
+  if (await turnRunning($)) {
+    const result = await callSwitch(cli, switchArgv(target, sid, pid, cont, auto, '--check'))
+    if (typeof result === 'string') return refuse(result)
+    if (!result.ok) return refusedBy(result)
+    checked = result
     if (!auto) {
       const answer = await ask($, 'A turn is running. Abort it and switch?', [ABORT, CANCEL])
       if (answer !== ABORT) return refuse('Switch cancelled.')
     }
-    try {
-      await $.turn.abort({ turnId: running })
-      cont = true
-    } catch {
-      const still = await turnRunning($)
-      if (still === running) return refuse('Cannot abort the running turn; switch cancelled.')
+    if (await dialogOpen()) return refuse('Answer the pending dialog first.', true)
+    const running = await turnRunning($)
+    if (running) {
+      try {
+        await $.turn.abort({ turnId: running })
+        cont = true
+        aborted = 'The turn was aborted. '
+      } catch {
+        const still = await turnRunning($)
+        if (still === running) return refuse('Cannot abort the running turn; switch cancelled.')
+      }
     }
   }
 
-  const argv = ['switch', target, '--session', sid, '--pid', pid, ...(cont ? ['--continue'] : []), ...(auto ? ['--rotation'] : []), '--json']
-  let r: ProcessRunResult
-  try {
-    r = await cli(argv, 120_000)
-  } catch (err) {
-    return refuse(`claude-profile switch failed: ${message(err)}`)
-  }
-  const result = parse<SwitchResult>(r)
-  if (!result || typeof result.ok !== 'boolean') return refuse(failure('switch', r))
-  const aborted = running && cont ? 'The turn was aborted. ' : ''
-  const warnings = Array.isArray(result.warnings) ? result.warnings.filter(w => typeof w === 'string' && w) : []
-  const warned = (text: string) => (warnings.length > 0 ? `${text} Warning: ${warnings.join(' ')}` : text)
-  if (!result.ok) {
-    const error = result.error || `exit ${r.exitCode}`
-    return { ok: false, text: warned(`${aborted}Cannot switch to ${target}: ${error}`), error }
-  }
-  if (result.subagents > 0) {
+  const result = await callSwitch(cli, switchArgv(target, sid, pid, cont, auto, checked ? '--checked' : undefined))
+  if (typeof result === 'string') return refuse(result)
+  if (!result.ok) return refusedBy(result)
+  const { subagents } = checked ?? result
+  if (subagents > 0) {
     return {
       ok: true,
       text: warned(
-        `Switching ${result.subagents} sub-agents first; this can take a few minutes. Do not type in this session.`,
+        result,
+        `Switching ${subagents} sub-agents first; this can take a few minutes. Do not type in this session.`,
       ),
     }
   }
   return {
     ok: true,
-    text: warned(`Switching from ${result.from} to ${result.target}; this session restarts in a moment.`),
+    text: warned(result, `Switching from ${result.from} to ${result.target}; this session restarts in a moment.`),
   }
 }
 
@@ -155,7 +180,10 @@ export const register: Register = on => {
   })
 
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) await $.state.set(turn, e.turnId)
+    if (e.agentId === undefined) {
+      await $.state.set(turn, e.turnId)
+      void armRotation($)
+    }
     return next(e)
   })
 

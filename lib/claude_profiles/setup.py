@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import shlex
 import shutil
 from pathlib import Path
@@ -12,7 +13,9 @@ from .util import die, read_json, warn, write_json
 
 HOOK_EVENT = "SessionStart"
 HOOK_MATCHER = "startup|resume|clear|compact"
-STATUSLINE_MODES = ("full", "tag", "none")
+STATUSLINE_MODES = ("full", "tag", "wrap", "none")
+REFRESH_SECONDS = {"full": 15, "tag": 60, "wrap": 15}
+WRAPPED_RE = re.compile(r"""((?:'[^']*'|"[^"]*"|\\.|[^\s'"\\|;&])+)\s+statusline\s+input\b[^|;&\n]*\|(?![|&]) ?""")
 PLUGIN_DIRS_VAR = "CLAUDE_CODE_PLUGIN_DIRS"
 
 
@@ -29,7 +32,52 @@ def hook_command() -> str:
 
 
 def statusline_entry(mode: str) -> dict:
-    return {"type": "command", "command": f"{_quoted_self()} statusline {mode}", "padding": 0, "refreshInterval": 60}
+    return {"type": "command", "command": f"{_quoted_self()} statusline {mode}", "padding": 0,
+            "refreshInterval": REFRESH_SECONDS[mode]}
+
+
+def _grouped(command: str) -> str:
+    return f"{{\n{command}\n}}" if re.search(r"[;&\n]|\|\|", command) else command
+
+
+def _ungrouped(piped: str) -> str:
+    inner = piped[2:-2]
+    if len(piped) > 4 and piped.startswith("{\n") and piped.endswith("\n}") and not re.search(r"^\s*}", inner, re.M):
+        return inner
+    return piped
+
+
+def _wrapped_match(statusline) -> re.Match | None:
+    command = statusline.get("command") if isinstance(statusline, dict) else None
+    match = WRAPPED_RE.match(command) if isinstance(command, str) else None
+    if match is None or not command[match.end():].strip():
+        return None
+    try:
+        words = shlex.split(match.group(1))
+    except ValueError:
+        return None
+    return match if len(words) == 1 and os.path.basename(words[0]) == "claude-profile" else None
+
+
+def wrap(statusline: dict) -> dict:
+    match = _wrapped_match(statusline)
+    command = statusline["command"]
+    if match is not None:
+        return {**statusline, "command": _quoted_self() + command[match.end(1):]}
+    interval = statusline.get("refreshInterval")
+    if isinstance(interval, bool) or not isinstance(interval, (int, float)) or interval <= 0:
+        interval = REFRESH_SECONDS["wrap"]
+    return {**statusline, "command": f"{_quoted_self()} statusline input | {_grouped(command)}",
+            "refreshInterval": min(interval, REFRESH_SECONDS["wrap"])}
+
+
+def unwrap(statusline: dict, previous) -> dict:
+    piped = statusline["command"][_wrapped_match(statusline).end():]
+    command = _ungrouped(piped)
+    original = previous.get("command") if isinstance(previous, dict) else None
+    if isinstance(original, str) and (original == command or _grouped(original) == piped):
+        return previous
+    return {**statusline, "command": command}
 
 
 def plugin_dir() -> Path:
@@ -151,7 +199,22 @@ def _is_ours(statusline, installed: dict) -> bool:
     cmd = statusline.get("command")
     if not isinstance(cmd, str):
         return False
-    return any(cmd.startswith(f"{prefix} statusline ") for prefix in (_quoted_self(), str(self_command())))
+    for prefix in (f"{_quoted_self()} statusline ", f"{self_command()} statusline "):
+        if cmd.startswith(prefix):
+            args = cmd[len(prefix):]
+            return args.split()[:1] in (["full"], ["tag"]) and not re.search(r"[|;&\n]", args)
+    return False
+
+
+def _check_wrappable(path: Path, statusline, ours: bool) -> None:
+    if statusline is None:
+        die(f"{path} has no statusLine to wrap; use --statusline full or --statusline tag")
+    command = statusline.get("command") if isinstance(statusline, dict) else None
+    if not isinstance(command, str) or not command.strip():
+        die(f"the statusLine in {path} has no command to wrap:\n  {json.dumps(statusline)}")
+    if ours:
+        die(f"the statusLine in {path} is already the claude-profiles one ({command}); "
+            f"`statusline full` shows fresh limits without wrap")
 
 
 def _write_settings(path: Path, before: dict, after: dict, dry_run: bool) -> bool:
@@ -191,9 +254,17 @@ def setup(cfg: Config, statusline: str | None, force: bool, dry_run: bool, plugi
     if own_hook:
         record["hook_command"] = cmd
     current = after.get("statusLine")
-    ours = _is_ours(current, installed)
+    wrapped = _wrapped_match(current) is not None
+    ours = wrapped or _is_ours(current, installed)
     previous = installed.get("previous_statusline")
-    if statusline in ("full", "tag"):
+    if wrapped and statusline is not None:
+        previous = unwrap(current, previous)
+    if statusline == "wrap":
+        if not wrapped:
+            _check_wrappable(path, current, ours)
+            previous = current
+        after["statusLine"] = record["statusline"] = wrap(current)
+    elif statusline in ("full", "tag"):
         desired = statusline_entry(statusline)
         if current is not None and not ours and current != desired:
             if not force:
@@ -250,8 +321,10 @@ def uninstall(cfg: Config, dry_run: bool) -> None:
     legacy = f"{self_command()} record --hook"
     _remove_hooks(after, {installed.get("hook_command"), hook_command(), legacy} - {None})
     _remove_plugin(after, {installed.get("plugin_dir"), str(plugin_dir())} - {None})
-    if _is_ours(after.get("statusLine"), installed):
-        previous = installed.get("previous_statusline")
+    current, previous = after.get("statusLine"), installed.get("previous_statusline")
+    if _wrapped_match(current) is not None:
+        after["statusLine"] = unwrap(current, previous)
+    elif _is_ours(current, installed):
         if previous is not None:
             after["statusLine"] = previous
         else:

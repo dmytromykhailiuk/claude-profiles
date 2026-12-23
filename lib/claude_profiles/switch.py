@@ -27,8 +27,10 @@ CHECK_TIMEOUT_ENV = "CLAUDE_PROFILES_SWITCH_CHECK_TIMEOUT"
 HERDR_GRACE_ENV = "CLAUDE_PROFILES_SWITCH_HERDR_GRACE"
 WORKING_ROTATION_ENV = "CLAUDE_PROFILES_SWITCH_WORKING_ROTATION_S"
 WORKING_MANUAL_ENV = "CLAUDE_PROFILES_SWITCH_WORKING_MANUAL_S"
+HERDR_BUSY_ENV = "CLAUDE_PROFILES_SWITCH_HERDR_BUSY_S"
 DEFAULTS = {TERM_WAIT_ENV: 15.0, LOCK_WAIT_ENV: 10.0, HERDR_TIMEOUT_ENV: 7200.0, CHECK_TIMEOUT_ENV: 60.0,
-            HERDR_GRACE_ENV: 60.0, WORKING_ROTATION_ENV: 30.0, WORKING_MANUAL_ENV: 300.0}
+            HERDR_GRACE_ENV: 60.0, WORKING_ROTATION_ENV: 30.0, WORKING_MANUAL_ENV: 300.0,
+            HERDR_BUSY_ENV: 300.0}
 SID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 RESULT_KEYS = ("switched", "skipped", "failed", "untrusted", "live")
 AUTH_ENV_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
@@ -46,13 +48,15 @@ PROMPT_DEAD = ("These sub-agents could not be relaunched; resume them by hand wi
                "{ids}.")
 POLL = 0.1
 PANE_POLL = 0.5
+HERDR_BUSY_POLL = 2.0
 
 
 class Refusal(Exception):
-    def __init__(self, msg: str, code: int = 3, job: dict | None = None):
+    def __init__(self, msg: str, code: int = 3, job: dict | None = None, retryable: bool = False):
         super().__init__(msg)
         self.code = code
         self.job = job
+        self.retryable = retryable
 
 
 def wait_setting(name: str, env=None) -> float:
@@ -384,6 +388,10 @@ def run_herdr_switch(root_sid: str, config_dir: str, target_name: str | None, ch
     return code, _result(data)
 
 
+def herdr_busy(code: int, data: dict) -> bool:
+    return code in (HERDR_REFUSED_HOLD, HERDR_REFUSED_LEGACY) and not data.get("untrusted")
+
+
 def supports_hold(agent: str, env=None) -> bool:
     try:
         r = subprocess.run([agent, "switch-profile", "--help"], capture_output=True, text=True,
@@ -541,7 +549,8 @@ def auth_warnings(env) -> list[str]:
             for var in AUTH_ENV_VARS if env.get(var)]
 
 
-def precheck(target: str, session_id: str, pid_raw: str, cont: bool, env=None, auto: bool = False) -> dict:
+def precheck(target: str, session_id: str, pid_raw: str, cont: bool, env=None, auto: bool = False,
+             checked: bool = False) -> dict:
     env = dict(os.environ if env is None else env)
     if not session_id or not SID_RE.match(session_id):
         raise Refusal(f"bad session id {session_id!r}", 3)
@@ -586,7 +595,7 @@ def precheck(target: str, session_id: str, pid_raw: str, cont: bool, env=None, a
         job["trust_grant"] = {"file": str(claude_json), "parent": str(parent)}
     holder = lock_busy(session_id)
     if holder:
-        _refuse(job, f"a switch of session {session_id} is already running (pid {holder})")
+        _refuse(job, f"a switch of session {session_id} is already running (pid {holder})", retryable=True)
     if target != cfg.default:
         pdir, shared = cfg.profile_dir(target), cfg.base_dir / "projects"
         if not same_link(pdir / "projects", shared):
@@ -607,22 +616,23 @@ def precheck(target: str, session_id: str, pid_raw: str, cont: bool, env=None, a
             _refuse(job, f"sub-agent folders are not trusted in profile {target}: "
                          f"{', '.join(str(u) for u in data['untrusted'])}; run {target}-claude there once and "
                          f"accept the trust dialog")
-        if code != 0 or data.get("error"):
+        busy = herdr_busy(code, data)
+        if (code != 0 or data.get("error")) and not (busy and checked):
             _refuse(job, f"herdr-agent switch-profile --check failed (exit {code}): "
-                         f"{data.get('error') or 'see herdr-agent'}")
-        job["subagents"] = len(data["switched"])
+                         f"{data.get('error') or 'see herdr-agent'}", retryable=busy)
+        job["subagents"] = 0 if busy else len(data["switched"])
     return job
 
 
-def _refuse(job: dict, msg: str, code: int = 3):
-    raise Refusal(msg, code, job)
+def _refuse(job: dict, msg: str, code: int = 3, retryable: bool = False):
+    raise Refusal(msg, code, job, retryable)
 
 
 def start_worker(job: dict, env=None) -> int:
     env = dict(os.environ if env is None else env)
     sid = job["session_id"]
     if not acquire_lock(sid, os.getpid()):
-        _refuse(job, f"a switch of session {sid} is already running")
+        _refuse(job, f"a switch of session {sid} is already running", retryable=True)
     try:
         log(sid, f"switch requested: {job['from']} -> {job['target']} (pid {job['pid']}, {job['transport']}, "
                  f"{job['subagents']} sub-agents)")
@@ -646,19 +656,21 @@ def start_worker(job: dict, env=None) -> int:
 
 
 def cmd_switch(target: str, session_id: str, pid_raw: str, cont: bool, as_json: bool, env=None,
-               auto: bool = False) -> int:
+               auto: bool = False, check: bool = False, checked: bool = False) -> int:
     out = {"ok": False, "target": target or "", "from": "", "transport": "", "subagents": 0}
     try:
-        job = precheck(target, session_id, pid_raw, cont, env, auto)
-        previous = rotation.note_switch(session_id, target)
-        try:
-            start_worker(job, env)
-        except Refusal:
-            rotation.revert_switch(session_id, previous)
-            raise
+        job = precheck(target, session_id, pid_raw, cont, env, auto, checked)
+        if not check:
+            previous = rotation.note_switch(session_id, target)
+            try:
+                start_worker(job, env)
+            except Refusal:
+                rotation.revert_switch(session_id, previous)
+                raise
     except Refusal as e:
         job = e.job or {}
-        out.update({"from": job.get("from", ""), "transport": job.get("transport", ""), "error": str(e)})
+        out.update({"from": job.get("from", ""), "transport": job.get("transport", ""), "error": str(e),
+                    "retryable": e.retryable})
         if job.get("warnings"):
             out["warnings"] = job["warnings"]
         if as_json:
@@ -674,7 +686,8 @@ def cmd_switch(target: str, session_id: str, pid_raw: str, cont: bool, as_json: 
     if as_json:
         print(json.dumps(out), flush=True)
     else:
-        print(f"switching session {session_id} from {job['from']} to {target} ({job['transport']}, "
+        action = "can switch" if check else "switching"
+        print(f"{action} session {session_id} from {job['from']} to {target} ({job['transport']}, "
               f"{job['subagents']} sub-agents)", flush=True)
         for w in job.get("warnings") or []:
             print(f"claude-profile: warning: {w}", file=sys.stderr)
@@ -754,6 +767,24 @@ class Worker:
             shown = False
         self.log(f"notified: {body}" if shown else f"error: cannot show the herdr notification: {body}")
 
+    def herdr_switch(self, extra: dict) -> tuple[int, dict, bool]:
+        job = self.job
+        limit = wait_setting(HERDR_BUSY_ENV, self.env)
+        end = time.monotonic() + limit
+        waited = False
+        while True:
+            code, data = run_herdr_switch(self.sid, job["config_dir"], job["target"], False, self.env, self.agent,
+                                          **extra)
+            left = end - time.monotonic()
+            if not herdr_busy(code, data) or left <= 0:
+                return code, data, False
+            if not waited:
+                self.log(f"herdr-agent is busy with another switch; waiting up to {limit:g}s")
+                waited = True
+            time.sleep(min(HERDR_BUSY_POLL, left))
+            if not pid_alive(self.pid):
+                return code, data, True
+
     def switch(self) -> int:
         job = self.job
         target = job["target"]
@@ -771,7 +802,13 @@ class Worker:
             else:
                 self.log(f"{self.agent} does not support {HOLD_FLAG}; calling it without {HOLD_FLAG}, "
                          f"--working-timeout and --release")
-        code, data = run_herdr_switch(self.sid, job["config_dir"], target, False, self.env, self.agent, **extra)
+        code, data, root_gone = self.herdr_switch(extra)
+        if root_gone:
+            self.held = False
+            self.log(f"process {self.pid} is gone while herdr-agent was busy; the session stays on {job['from']} "
+                     f"and is not relaunched")
+            sessions.record(self.sid, job["from"])
+            return 2
         switched, failed = _ids(data["switched"]), _ids(data["failed"])
         live = _ids(data["live"])
         fallback, dead = failed_ids(data["failed"])

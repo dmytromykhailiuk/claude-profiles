@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0 — 2026-12-23
+
+- Profile rotation: a busy refusal (another switch is running) is retried on the next poll instead of after 5 minutes;
+  other refusals are retried after 60 s. A running turn is aborted only after the switch passes a check.
+  `/bind-profiles status` shows the last refusal, and a repeated one is not shown again.
+- Profile rotation starts again at the next turn after a failed `bindings` call or a changed session id.
+- `switch --check` validates without switching, `switch --checked` follows it, and a JSON refusal has `retryable`.
+- The switch worker waits for a busy `herdr-agent` up to `CLAUDE_PROFILES_SWITCH_HERDR_BUSY_S` (300 s).
+- The status line shows the profile's fresh usage limits, so an idle session follows what its sub-agents spend:
+  `statusline full` (refreshed every 15 s after `setup --statusline full` is run again) and the new filter
+  `statusline input`.
+- `setup --statusline wrap` keeps your own status line and feeds it those limits; `none` and `--uninstall` restore it.
+- A hand-edited `full` or `tag` status line that also contains `|`, `;`, `&` or a newline now counts as your own.
+
 ## 0.3.2 — 2026-12-21
 
 - `claude-profile switch` no longer refuses a folder with pre-approved project MCP servers when a parent folder (other

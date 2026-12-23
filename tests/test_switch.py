@@ -74,7 +74,14 @@ if "--help" in argv or "--release" in argv:
     sys.exit(0)
 mode = "check" if "--check" in argv else "run"
 with open(os.environ["FAKE_HA_PLAN"]) as f:
-    step = json.load(f).get(mode, {})
+    plan = json.load(f)
+step = plan.get(mode, {})
+if isinstance(step, list):
+    steps, step = step, step[0]
+    if len(steps) > 1:
+        plan[mode] = steps[1:]
+        with open(os.environ["FAKE_HA_PLAN"], "w") as f:
+            json.dump(plan, f)
 d = os.path.join(os.environ["FAKE_STATE"], "switch")
 requests = sorted(n for n in os.listdir(d) if n.endswith(".json")) if os.path.isdir(d) else []
 with open(os.environ["FAKE_EVENTS"], "a") as f:
@@ -229,7 +236,9 @@ class SwitchCase(ProfileCase):
         lines = out.strip().splitlines()
         self.assertEqual(len(lines), 1, out)
         data = json.loads(lines[0])
-        self.assertEqual(set(data) - {"error", "warnings"}, {"ok", "target", "from", "transport", "subagents"})
+        self.assertEqual(set(data) - {"error", "warnings", "retryable"},
+                         {"ok", "target", "from", "transport", "subagents"})
+        self.assertEqual("retryable" in data, not data["ok"])
         return data
 
     def herdr_set(self, **state):
@@ -248,16 +257,17 @@ class SwitchCase(ProfileCase):
                                os.readlink(p) if os.path.islink(p) else None)
         return out
 
-
-    def refused(self, target, pid, fragment, env=None, code=3):
+    def refused(self, target, pid, fragment, *extra, env=None, code=3, retryable=False):
         before = self.tree()
-        data = self.switch_cli(target, pid, code=code, env=env)
+        data = self.switch_cli(target, pid, *extra, code=code, env=env)
         self.assertIs(data["ok"], False)
+        self.assertIs(data["retryable"], retryable)
         self.assertIn(fragment, data["error"])
         self.assertEqual(data["target"], target)
         self.assertEqual(self.tree(), before, "a refused switch changed files")
         self.assertEqual(self.events("sigterm"), [])
         return data
+
 
 class PrecheckTests(SwitchCase):
     def test_same_profile(self):
@@ -280,7 +290,7 @@ class PrecheckTests(SwitchCase):
         path = switch.lock_path(SID)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"pid": os.getpid()}))
-        self.refused("personal", root.pid, "already running")
+        self.refused("personal", root.pid, "already running", retryable=True)
         self.assertEqual(json.loads(path.read_text()), {"pid": os.getpid()})
 
     def test_no_transport(self):
@@ -313,6 +323,58 @@ class PrecheckTests(SwitchCase):
         [ev] = self.events("herdr-agent")
         self.assertEqual(ev["argv"], ["switch-profile", "--root", SID, "--config-dir", "", "--target-name",
                                       "personal", "--check", "--json"])
+
+    def test_busy_herdr_agent_is_retryable_and_untrusted_is_not(self):
+        root = self.start_root()
+        env = self.session_env(herdr=True)
+        for code in (8, 3):
+            with self.subTest(code=code):
+                self.plan(check={"code": code, "data": {"error": "another switch-profile is running"}})
+                data = self.refused("personal", root.pid, "another switch-profile is running", env=env,
+                                    retryable=True)
+                self.assertTrue(data["error"].startswith(f"herdr-agent switch-profile --check failed (exit {code})"))
+                self.refused("personal", root.pid, "another switch-profile is running", "--check", env=env,
+                             retryable=True)
+                self.plan(check={"code": code, "data": {"untrusted": ["/x/agent"], "error": "not trusted"}})
+                for extra in ((), ("--check",), ("--checked",)):
+                    self.refused("personal", root.pid, "sub-agent folders are not trusted", *extra, env=env)
+        self.assertEqual({e["mode"] for e in self.events("herdr-agent")}, {"check"})
+
+    def test_lost_race_for_the_own_lock_is_retryable(self):
+        root = self.start_root()
+        with mock.patch.object(switch, "acquire_lock", return_value=False):
+            self.refused("personal", root.pid, "already running", retryable=True)
+
+    def test_checked_accepts_only_a_busy_herdr_agent(self):
+        root = self.start_root()
+        env = self.session_env(herdr=True)
+        self.plan(check={"code": 2, "data": {"error": "boom"}})
+        self.refused("personal", root.pid, "--check failed (exit 2): boom", "--checked", env=env)
+        self.refused("work", root.pid, "already on profile work", "--checked", env=env)
+
+    def test_check_changes_nothing_and_starts_no_worker(self):
+        rotation.save_binding(rotation.new_binding(SID, ["work", "personal"]))
+        child = self.cwd / "pkg"
+        child.mkdir()
+        (child / ".mcp.json").write_text("{}")
+        root = self.start_root(cwd=child)
+        self.plan(check={"data": {"switched": [{"id": "a1", "session_id": "x"}]}})
+        before = self.tree()
+        with mock.patch.object(switch.subprocess, "Popen", wraps=subprocess.Popen) as popen:
+            data = self.switch_cli("personal", root.pid, "--check", env=self.session_env(herdr=True))
+            out, _ = self.run_cli("switch", "personal", "--session", SID, "--pid", str(root.pid), "--check")
+        self.assertEqual(data, {"ok": True, "target": "personal", "from": "work", "transport": "supervisor",
+                                "subagents": 1})
+        self.assertTrue(out.startswith(f"can switch session {SID} from work to personal"), out)
+        self.assertEqual(self.tree(), before)
+        self.assertFalse(switch.lock_path(SID).exists())
+        self.assertFalse([c for c in popen.call_args_list if "switch-worker" in c.args[0]])
+        self.assertEqual([e["mode"] for e in self.events("herdr-agent")], ["check", "check"])
+        self.assertIsNone(root.poll())
+
+    def test_check_with_checked_is_a_usage_error(self):
+        _, err = self.run_cli("switch", "personal", "--check", "--checked", code=2)
+        self.assertIn("not allowed with argument", err)
 
     def test_herdr_agent_check_failure(self):
         root = self.start_root()
@@ -356,7 +418,7 @@ class PrecheckTests(SwitchCase):
         path = switch.lock_path(SID)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"pid": os.getpid()}))
-        self.refused("personal", root.pid, "already running")
+        self.refused("personal", root.pid, "already running", retryable=True)
         path.unlink()
         other = Path(os.path.realpath(self.tmp / "elsewhere"))
         other.mkdir()
@@ -485,6 +547,22 @@ class SwitchCommandTests(SwitchCase):
         self.assertIn("lock released", switch.log_path(SID).read_text())
 
 
+    def test_checked_switch_waits_for_a_busy_herdr_agent(self):
+        root = self.start_root()
+        busy = {"code": 8, "data": {"error": "another switch-profile is running"}}
+        self.plan(check=busy, run=[busy, {"data": {"switched": []}}])
+        data = self.switch_cli("personal", root.pid, "--checked", env=self.session_env(herdr=True))
+        worker = switch.lock_holder(SID)
+        self.assertIsNotNone(worker)
+        self.workers.append(worker)
+        self.assertEqual((data["ok"], data["subagents"]), (True, 0))
+        wait_for(lambda: root.poll() is not None, timeout=20, what="root SIGTERM")
+        wait_for(lambda: not switch.lock_path(SID).exists() and not alive(worker), what="worker exit")
+        self.assertEqual([e["mode"] for e in self.events("herdr-agent")], ["check", "run", "run"])
+        self.assertEqual(len(self.events("sigterm")), 1)
+        self.assertEqual(sessions.profile_of(load(), SID), "personal")
+
+
 class InheritedTrustTests(SwitchCase):
     def setUp(self):
         super().setUp()
@@ -534,7 +612,7 @@ class InheritedTrustTests(SwitchCase):
         path = switch.lock_path(SID)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"pid": os.getpid()}))
-        self.refused("personal", root.pid, "already running")
+        self.refused("personal", root.pid, "already running", retryable=True)
 
     def test_no_trusted_parent_or_only_home(self):
         child = Path(os.path.realpath(self.home)) / "proj"
@@ -653,7 +731,83 @@ class WorkerTests(SwitchCase):
         log = self.assert_released()
         self.assertIn("b2", log)
 
+    def busy_sleep(self, action=None):
+        real_sleep, waits = time.sleep, []
+
+        def sleep(seconds):
+            if seconds != switch.HERDR_BUSY_POLL:
+                return real_sleep(seconds)
+            waits.append(seconds)
+            if action:
+                action()
+
+        return mock.patch.object(switch.time, "sleep", sleep), waits
+
+    def test_worker_retries_until_the_herdr_lock_is_free(self):
+        busy = {"code": 8, "data": {"error": "tree is busy"}}
+        root = self.start_root()
+        self.plan(run=[busy, busy, dict(busy, code=3), {"data": {"switched": [{"id": "a1", "session_id": "x"}]}}])
+        job = self.job(root, self.session_env(herdr=True))
+        patch, waits = self.busy_sleep()
+        with patch:
+            self.assertEqual(self.run_worker(job), 0)
+        root.wait(5)
+        self.assertEqual(waits, [2.0, 2.0, 2.0])
+        self.assertEqual([e["mode"] for e in self.events("herdr-agent")], ["check"] + ["run"] * 4)
+        [term] = self.events("sigterm")
+        self.assertEqual(term["request"]["subagents"]["switched"], ["a1"])
+        self.assertEqual(sessions.profile_of(load(), SID), "personal")
+        self.assertEqual(len(self.events("ha-release")), 1)
+        log = self.assert_released()
+        self.assertEqual(log.count("herdr-agent is busy with another switch; waiting up to 300s"), 1)
+
+    def test_worker_gives_up_on_a_busy_herdr_agent_after_the_limit(self):
+        os.environ[switch.HERDR_BUSY_ENV] = "0.5"
+        started = time.monotonic()
+        log = self.assert_refusal(8)
+        self.assertGreaterEqual(time.monotonic() - started, 0.5)
+        self.assertGreaterEqual(len(self.events("herdr-agent")), 2)
+        self.assertIn("waiting up to 0.5s", log)
+
+    def test_worker_stops_waiting_when_the_root_is_gone(self):
+        for transport in ("supervisor", "herdr-pane"):
+            with self.subTest(transport=transport):
+                self.events_file.unlink(missing_ok=True)
+                root = self.start_root()
+                self.plan(run={"code": 8, "data": {"error": "tree is busy"}})
+                job = self.job(root, self.session_env(supervised=transport == "supervisor", herdr=True,
+                                                      HERDR_PANE_ID="p9"))
+                self.assertEqual(job["transport"], transport)
+
+                def close_root():
+                    root.kill()
+                    root.wait(5)
+
+                patch, waits = self.busy_sleep(close_root)
+                with patch:
+                    self.assertEqual(self.run_worker(job), 2)
+                self.assertEqual(waits, [2.0])
+                self.assertEqual([e["mode"] for e in self.events("herdr-agent")], ["check", "run"])
+                self.assertEqual(self.events("sigterm") + self.events("ha-release"), [])
+                self.assertEqual(self.herdr_calls("pane", "run"), [])
+                self.assertFalse(supervisor.request_path(root.pid).exists())
+                self.assertEqual(sessions.profile_of(load(), SID), "work")
+                self.assertIn(f"process {root.pid} is gone while herdr-agent was busy", self.assert_released())
+
+    def test_untrusted_refusal_of_the_worker_run_is_not_retried(self):
+        root = self.start_root()
+        self.plan(run={"code": 8, "data": {"untrusted": ["/x/agent"], "error": "not trusted"}})
+        job = self.job(root, self.session_env(herdr=True))
+        patch, waits = self.busy_sleep()
+        with patch:
+            self.assertEqual(self.run_worker(job), 2)
+        self.assertEqual(waits, [])
+        self.assertEqual([e["mode"] for e in self.events("herdr-agent")], ["check", "run"])
+        self.assertIsNone(root.poll())
+        self.assertNotIn("is busy with another switch", self.assert_released())
+
     def test_herdr_agent_error_leaves_root_untouched(self):
+        os.environ[switch.HERDR_BUSY_ENV] = "0"
         for plan in ({"code": 2}, {"code": 3}, {"code": 0, "raw": "not json"}):
             with self.subTest(plan=plan):
                 self.events_file.unlink(missing_ok=True)
@@ -813,15 +967,19 @@ class WorkerTests(SwitchCase):
         self.assertNotIn("tree marker of", log)
         root.kill()
         root.wait(5)
+        return log
 
     def test_refusal_exit_8_of_new_cli_sends_no_release(self):
+        os.environ[switch.HERDR_BUSY_ENV] = "0"
         self.assert_refusal(8)
 
     def test_refusal_exit_3_of_old_cli_sends_no_release(self):
         os.environ["FAKE_HA_OLD"] = "1"
+        os.environ[switch.HERDR_BUSY_ENV] = "0"
         self.assert_refusal(3)
 
     def test_exit_3_of_new_cli_and_exit_8_of_old_cli_are_plain_failures(self):
+        os.environ[switch.HERDR_BUSY_ENV] = "0"
         for old, code in ((False, 3), (True, 8)):
             with self.subTest(old=old, code=code):
                 self.events_file.unlink(missing_ok=True)
@@ -1200,6 +1358,7 @@ class HerdrAgentTests(ProfileCase):
         self.assertEqual(switch.wait_setting(switch.HERDR_GRACE_ENV, {}), 60.0)
         self.assertEqual(switch.wait_setting(switch.WORKING_ROTATION_ENV, {}), 30.0)
         self.assertEqual(switch.wait_setting(switch.WORKING_MANUAL_ENV, {}), 300.0)
+        self.assertEqual(switch.wait_setting(switch.HERDR_BUSY_ENV, {}), 300.0)
 
     def test_hold_flags_and_probe(self):
         agent = self.tmp / "ha"

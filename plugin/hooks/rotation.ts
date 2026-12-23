@@ -38,12 +38,29 @@ const waitArgv = (sid: string, target: string, resumeAt: string) => ['rotation',
 const resumedArgv = (sid: string) => ['rotation', 'resumed', '--session', sid, '--json']
 
 const WINDOWS = ['five_hour', 'seven_day']
-const ALREADY_RUNNING = /already running/i
-const BACKOFF_MS = 5 * 60_000
+const LOCK_HOLDER = /\s*\(pid \d+\)/g
+const BACKOFF_MS = 60_000
+
+type Refusals = {
+  sid: string
+  last: Map<string, { why: string; at: number }>
+  all?: { key: string; at: number }
+}
 
 let ticker: Timer | undefined
 let ticking = false
-let refusedAll: { key: string; at: number } | undefined
+let armedSid: string | undefined
+let arming = 0
+let refusals: Refusals = { sid: '', last: new Map() }
+
+function resetRefusals(sid: string): void {
+  refusals = { sid, last: new Map() }
+}
+
+function refusalsOf(sid: string): Refusals {
+  if (refusals.sid !== sid) resetRefusals(sid)
+  return refusals
+}
 
 function stopTicker(): void {
   ticker?.cancel()
@@ -69,8 +86,14 @@ function windowArg(limit: SessionRateLimit): string {
   return `${limit.kind}=${limit.percentUsed}${limit.resetsAt ? `@${limit.resetsAt}` : ''}`
 }
 
-function arm($: EngineInterface, r: ProcessRunResult): string[] {
+async function arm($: EngineInterface, sid: string, call: () => Promise<ProcessRunResult>): Promise<string[]> {
+  const mine = ++arming
+  armedSid = undefined
+  const r = await call()
+  if (mine !== arming) return []
   const bindingsOut = r.exitCode === 0 ? parse<BindingsReply>(r) : undefined
+  if (bindingsOut?.ok === true) armedSid = sid
+  else $.ui.log(failure('bindings', r), { to: 'debug' })
   if (bindingsOut?.ok !== true || bindingsOut.bound !== true) {
     stopTicker()
     return []
@@ -99,26 +122,39 @@ async function report($: EngineInterface, limits: SessionRateLimit[], exhausted:
   if (!agentId && ticker && reportOut.blocked === true) await tick($)
 }
 
-async function trySwitch($: EngineInterface, candidates: string[]): Promise<'switched' | 'stopped' | 'refused'> {
+async function trySwitch($: EngineInterface, known: Refusals, candidates: string[]): Promise<'switched' | 'stopped' | 'refused'> {
   for (const candidate of candidates) {
     const outcome = await runSwitch($, candidate, { auto: true })
     if (outcome.ok) {
       $.ui.toast(`Usage limits reached. ${outcome.text}`, { timeoutMs: 10_000 })
       return 'switched'
     }
-    const why = `Profile rotation could not switch to ${candidate}: ${outcome.error || outcome.text}`
-    $.ui.toast(why, { timeoutMs: 10_000 })
-    $.ui.log(why)
-    if (ALREADY_RUNNING.test(outcome.error || outcome.text)) return 'stopped'
+    const why = outcome.error || outcome.text
+    const before = known.last.get(candidate)?.why
+    known.last.set(candidate, { why, at: await $.clock.now() })
+    if (before?.replace(LOCK_HOLDER, '') !== why.replace(LOCK_HOLDER, '')) {
+      const text = `Profile rotation could not switch to ${candidate}: ${why}`
+      $.ui.toast(text, { timeoutMs: 10_000 })
+      $.ui.log(text)
+    }
+    if (outcome.retryable) return 'stopped'
   }
   return candidates.length > 0 ? 'refused' : 'stopped'
 }
 
-async function autoSwitch($: EngineInterface, current: string | null, candidates: string[]): Promise<void> {
+async function autoSwitch(
+  $: EngineInterface,
+  sid: string,
+  current: string | null,
+  candidates: string[],
+): Promise<void> {
+  const known = refusalsOf(sid)
   const key = JSON.stringify([current, [...candidates].sort()])
-  if (refusedAll?.key === key && (await $.clock.now()) - refusedAll.at < BACKOFF_MS) return
-  refusedAll = undefined
-  if ((await trySwitch($, candidates)) === 'refused') refusedAll = { key, at: await $.clock.now() }
+  if (known.all?.key === key && (await $.clock.now()) - known.all.at < BACKOFF_MS) return
+  known.all = undefined
+  const outcome = await trySwitch($, known, candidates)
+  if (outcome === 'switched') resetRefusals(sid)
+  if (outcome === 'refused') known.all = { key, at: await $.clock.now() }
 }
 
 async function tick($: EngineInterface): Promise<void> {
@@ -151,13 +187,16 @@ async function rotate($: EngineInterface): Promise<void> {
 
   if (nextOut.action === 'none') {
     if (nextOut.reason === 'unbound') stopTicker()
+    if (nextOut.reason === 'ok') resetRefusals(sid)
     return
   }
 
   if (nextOut.action === 'switch') {
-    await autoSwitch($, nextOut.current, lines(nextOut.candidates))
+    await autoSwitch($, sid, nextOut.current, lines(nextOut.candidates))
     return
   }
+
+  resetRefusals(sid)
 
   if (nextOut.action === 'wait') {
     const target = nextOut.target
@@ -219,7 +258,9 @@ async function bindProfiles($: EngineInterface, args: string): Promise<string> {
     const r = await cli(unbindArgv(sid))
     const unbindOut = r.exitCode === 0 ? parse<UnbindReply>(r) : undefined
     if (unbindOut?.ok !== true) return failure('unbind', r)
+    arming++
     stopTicker()
+    resetRefusals(sid)
     return `Profile rotation is off for session ${unbindOut.session_id || sid}.`
   }
 
@@ -233,6 +274,9 @@ async function bindProfiles($: EngineInterface, args: string): Promise<string> {
     if (bindingsOut.wait_target && bindingsOut.resume_at) {
       status.push(`Waiting for usage to reset: goes on with ${bindingsOut.wait_target} at ${when(bindingsOut.resume_at)}.`)
     }
+    for (const [profile, { why, at }] of refusalsOf(sid).last) {
+      status.push(`Last refusal for ${profile} at ${when(new Date(at).toISOString())}: ${why}`)
+    }
     status.push(`Checked every ${bindingsOut.poll_seconds} s.`)
     for (const warning of lines(bindingsOut.warnings)) status.push(`Warning: ${warning}`)
     return status.join('\n')
@@ -244,12 +288,25 @@ async function bindProfiles($: EngineInterface, args: string): Promise<string> {
   const r = await cli(bindArgv(sid, pid, names))
   const bindOut = r.exitCode === 0 ? parse<BindReply>(r) : undefined
   if (bindOut?.ok !== true) return failure('bind', r)
-  arm($, await cli(bindingsArgv(sid)))
+  resetRefusals(sid)
+  await arm($, sid, () => cli(bindingsArgv(sid)))
   const text = [
     `Session ${bindOut.session_id || sid} rotates through ${lines(bindOut.profiles).join(' → ')} when usage limits run out.`,
   ]
   for (const warning of lines(bindOut.warnings)) text.push(`Warning: ${warning}`)
   return text.join('\n')
+}
+
+export async function armRotation($: EngineInterface): Promise<void> {
+  try {
+    if ((await herdr($)).agentId) return
+    const { sid, env } = await sessionId($)
+    if (!sid || sid === armedSid) return
+    const warnings = await arm($, sid, async () => (await makeCli($, env, bindingsArgv(sid))).listed)
+    for (const warning of warnings) $.ui.log(`Profile rotation: ${warning}`)
+  } catch (err) {
+    $.ui.log(`profile rotation did not start: ${message(err)}`, { to: 'debug' })
+  }
 }
 
 export async function startRotation($: EngineInterface): Promise<void> {
@@ -260,15 +317,7 @@ export async function startRotation($: EngineInterface): Promise<void> {
     immediate: true,
     isTerminalOnly: true,
   })
-  try {
-    const { sid, env } = await sessionId($)
-    if (sid && !(await herdr($)).agentId) {
-      const { listed } = await makeCli($, env, bindingsArgv(sid))
-      for (const warning of arm($, listed)) $.ui.log(`Profile rotation: ${warning}`)
-    }
-  } catch (err) {
-    $.ui.log(`profile rotation did not start: ${message(err)}`, { to: 'debug' })
-  }
+  await armRotation($)
 }
 
 export function registerRotation(on: On): void {

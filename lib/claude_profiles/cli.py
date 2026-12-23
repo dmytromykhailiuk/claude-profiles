@@ -201,7 +201,8 @@ def cmd_run(argv: list[str]) -> int:
 
 
 def cmd_switch(a) -> int:
-    return switch.cmd_switch(a.target, a.session, a.pid, a.cont, a.json, auto=a.rotation)
+    return switch.cmd_switch(a.target, a.session, a.pid, a.cont, a.json, auto=a.rotation,
+                             check=a.check, checked=a.checked)
 
 
 def cmd_dir(a) -> None:
@@ -304,7 +305,13 @@ def cmd_migrate_legacy(a) -> None:
 
 
 def cmd_statusline(a) -> int:
-    return statusline.run(load(), a.mode)
+    if a.mode != "input":
+        return statusline.run(load(), a.mode)
+    try:
+        cfg = load()
+    except Exception:
+        cfg = None
+    return statusline.run_input(cfg)
 
 
 def cmd_uninstall(a) -> None:
@@ -574,7 +581,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("item", nargs="?")
     s.set_defaults(fn=cmd_shared)
     s = sub.add_parser("setup", help="install the SessionStart hook, optionally the status line and the /switch-profile plugin")
-    s.add_argument("--statusline", choices=setup.STATUSLINE_MODES)
+    s.add_argument("--statusline", choices=setup.STATUSLINE_MODES,
+                   help="full or tag: our status line; wrap: keep your own and feed it fresh limits; none: undo")
     s.add_argument("--force", action="store_true", help="replace a status line that is not ours")
     s.add_argument("--plugin", action="store_true",
                    help="load the /switch-profile plugin in every profile (env.CLAUDE_CODE_PLUGIN_DIRS)")
@@ -595,6 +603,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--continue", dest="cont", action="store_true", help="the current turn was aborted; continue it")
     s.add_argument("--rotation", action="store_true",
                    help="the switch comes from the profile rotation: wait up to 30 s, not 300 s, for running turns")
+    mode = s.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="only validate; switch nothing")
+    mode.add_argument("--checked", action="store_true",
+                      help="the caller has just run --check: wait for a busy herdr-agent instead of refusing")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_switch)
     s = sub.add_parser("bind", help="bind a session to profiles it rotates through when usage limits run out")
@@ -640,7 +652,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--json", action="store_true")
     r.set_defaults(fn=cmd_rotation_resumed)
     s = sub.add_parser("statusline", help="status line command for Claude Code")
-    s.add_argument("mode", choices=("tag", "full"))
+    s.add_argument("mode", choices=("tag", "full", "input"),
+                   help="tag: the profile name; full: the dashboard; input: a filter that puts the profile's fresh "
+                        "limits into the status line JSON on stdin")
     s.set_defaults(fn=cmd_statusline)
     s = sub.add_parser("uninstall", help="remove the hook, status line and commands; keep profiles and logins")
     s.set_defaults(fn=cmd_uninstall)
